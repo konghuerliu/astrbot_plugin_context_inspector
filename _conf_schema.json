@@ -1,0 +1,16 @@
+{
+  "max_records": {
+    "description": "最多保留多少个会话记录",
+    "hint": "只保留最近的会话；超出的旧记录被丢弃并计入「累计丢弃」。",
+    "type": "int",
+    "default": 50,
+    "slider": {"min": 5, "max": 500, "step": 5}
+  },
+  "history_keep_days": {
+    "description": "运行流水保留天数（每次模型运行记一条）",
+    "hint": "按天滚动删除，最旧的整天先删。也可在「运行流水」页面直接填天数保存。0 = 不记录流水。",
+    "type": "int",
+    "default": 30,
+    "slider": {"min": 0, "max": 365, "step": 1}
+  }
+}
