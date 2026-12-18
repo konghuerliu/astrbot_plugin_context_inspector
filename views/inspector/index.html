@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Token 记账本</title>
+    <script>
+      /* 首屏前定皮肤（自动/亮/暗），避免主题闪烁 */
+      try {
+        document.documentElement.dataset.ciSkin = localStorage.getItem("ci.skin") || "auto";
+      } catch (e) {
+        document.documentElement.dataset.ciSkin = "auto";
+      }
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./style.css?v=171" />
+  </head>
+  <body>
+    <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+    <div class="shell">
+      <aside class="side">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <path d="M2 17h6l2.4-6.6L14 23l3-9 2.2 5.2H30" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-cn">Token 记账本</span>
+            <span class="brand-en">token ledger</span>
+          </span>
+          <span class="brand-ver">v1.7.2</span>
+        </div>
+
+        <nav id="nav" aria-label="视图切换">
+          <button class="nav-item active" data-view="overview" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="5" height="5" rx="1.3"/><rect x="9" y="2.5" width="5" height="5" rx="1.3"/><rect x="2" y="9" width="5" height="4.5" rx="1.3"/><rect x="9" y="9" width="5" height="4.5" rx="1.3"/></svg>
+            概览
+          </button>
+          <button class="nav-item" data-view="usage" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12.5l3.6-4.2 2.8 2.2L14 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 13.5h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            聊天消耗
+          </button>
+          <button class="nav-item" data-view="shadow" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 2.5h9.6v11l-2.4-1.5L8 13.5l-2.4-1.5-2.4 1.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M5.6 6h4.8M5.6 8.6h4.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            后台消耗
+          </button>
+          <button class="nav-item" data-view="total" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 5.4v5.2M5.4 8h5.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            全部总账
+          </button>
+          <button class="nav-item" data-view="ctx" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8h11M8 2.5v11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+            上下文载入
+          </button>
+          <button class="nav-item" data-view="history" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.6V8l2.4 1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            运行流水
+          </button>
+          <button class="nav-item" data-view="storage" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="4" rx="5.5" ry="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+            存储状态
+          </button>
+        </nav>
+
+        <div class="side-foot">
+          <div class="live"><span class="dot" aria-hidden="true"></span><span id="status">连接中…</span></div>
+          <p class="side-note">大数自动换算为「万/亿」<br />鼠标悬停数字可看精确值</p>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="head">
+          <h1 id="view-title">概览</h1>
+          <div class="head-right">
+            <span class="badge" id="session-badge">0 会话</span>
+            <button class="icon-btn" id="btn-skin" type="button" title="外观：自动">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+            <button class="ghost" id="refresh" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              刷新
+            </button>
+            <button class="ghost danger" id="clear" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5v-1a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1M4.5 4.5l.6 8a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              清空记录
+            </button>
+          </div>
+        </header>
+
+        <section id="panel-overview" class="view active" role="tabpanel">
+          <div class="grid-top">
+            <div class="card ring-card">
+              <div class="card-head">
+                <h2>缓存命中率</h2>
+                <span class="hint">各会话最近一轮的平均值</span>
+              </div>
+              <div class="ring-body">
+                <div class="ring-wrap">
+                  <svg class="ring" viewBox="0 0 120 120" role="img" aria-label="平均缓存命中率">
+                    <circle class="ring-track" cx="60" cy="60" r="52" />
+                    <circle class="ring-fill" id="ring-fill" cx="60" cy="60" r="52" />
+                  </svg>
+                  <div class="ring-label">
+                    <b id="ring-value">—</b>
+                    <span id="ring-sub">等待数据</span>
+                  </div>
+                </div>
+                <div class="ring-side">
+                  <div class="kv-big"><span>缓存命中（省钱）</span><b class="hit" id="agg-cached">—</b></div>
+                  <div class="kv-big"><span>全新计算（未命中）</span><b class="miss" id="agg-uncached">—</b></div>
+                  <div class="kv-big"><span>覆盖会话</span><b id="agg-cache-sessions">—</b></div>
+                </div>
+              </div>
+            </div>
+            <div class="tiles kpi-grid" id="tiles"></div>
+          </div>
+
+          <div class="card table-card">
+            <div class="card-head">
+              <h2>会话明细</h2>
+              <span class="hint">共 <b id="row-count">0</b> 个会话 · 点「详情」看分段与工具</span>
+            </div>
+            <div class="sess-toolbar">
+              <input
+                class="search-input"
+                id="sess-search"
+                type="search"
+                placeholder="搜索会话 / 群号 / 用户 / 平台 / 模型…"
+                autocomplete="off"
+              />
+              <div class="range-chips" id="sess-type-filter" aria-label="按会话类型筛选">
+                <button class="chip active" data-stype="all" type="button">全部</button>
+                <button class="chip" data-stype="group" type="button">群聊</button>
+                <button class="chip" data-stype="private" type="button">私聊</button>
+                <button class="chip" data-stype="unknown" type="button">其他</button>
+              </div>
+              <select class="date-more" id="sess-sort" aria-label="排序方式">
+                <option value="recent">最近请求在前</option>
+                <option value="prompt">输入 token 多的在前</option>
+                <option value="completion">输出 token 多的在前</option>
+                <option value="hit_rate">缓存命中率高的在前</option>
+                <option value="duration">耗时长的在前</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="sessions-table">
+                <thead>
+                  <tr>
+                    <th class="col-session">会话</th>
+                    <th class="col-platform">平台</th>
+                    <th class="col-time">最近请求</th>
+                    <th class="col-num">输入 token</th>
+                    <th class="col-num">输出 token</th>
+                    <th class="col-num">耗时</th>
+                    <th class="col-cache">缓存命中 / 未命中</th>
+                    <th class="col-action"></th>
+                  </tr>
+                </thead>
+                <tbody id="rows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-usage" class="view" role="tabpanel">
+          <div class="card trend-card" data-trend="ledger">
+            <div class="card-head">
+              <div class="card-title">
+                <h2>聊天消耗走势</h2>
+                <p class="card-sub">你和机器人聊天花的，每一轮都记了一条流水</p>
+              </div>
+              <div class="trend-controls">
+                <div class="range-chips" data-trend-mode>
+                  <button class="chip active" data-mode="line" type="button">平滑曲线</button>
+                  <button class="chip" data-mode="stack" type="button">堆叠构成</button>
+                </div>
+                <div class="range-chips" data-trend-range>
+                  <button class="chip" data-days="7" type="button">近 7 天</button>
+                  <button class="chip active" data-days="14" type="button">近 14 天</button>
+                  <button class="chip" data-days="30" type="button">近 30 天</button>
+                </div>
+              </div>
+            </div>
+            <div class="trend-legend" data-trend-legend></div>
+            <div class="trend-wrap">
+              <div class="trend-plot" data-trend-plot>
+                <div class="empty">还没有运行流水，让机器人跑几轮就有了。</div>
+              </div>
+              <div class="trend-tip" data-trend-tip hidden></div>
+            </div>
+            <div class="trend-foot">
+              <span data-trend-label>—</span>
+              <span class="hint">虚线为区间日均 · 最高点已标出峰值</span>
+            </div>
+            <div class="tiles" id="usage-tiles"></div>
+          </div>
+
+          <div class="rank-toolbar">
+            <div class="rank-toolbar-left">
+              <span class="rank-toolbar-title">聊天消耗排行榜</span>
+              <span class="hint">会话与用户并排展示，模型通栏对齐明细</span>
+            </div>
+            <div class="rank-toolbar-actions">
+              <button class="chip" id="toggle-cost-mode" type="button" title="排行榜按费用排序，行内金额用「全部总账」页填的单价换算">¥ 费用视角</button>
+              <button class="chip" id="toggle-unknown-model" type="button">归并旧版未知模型</button>
+              <div class="range-chips rank-chips" data-rank-scope>
+                <button class="chip active" data-scope="all" type="button">全部</button>
+                <button class="chip" data-scope="today" type="button">今天</button>
+              </div>
+            </div>
+          </div>
+          <div class="usage-rank-grid">
+            <div class="card rank-card">
+              <div class="card-head">
+                <h2>会话消耗 Top</h2>
+                <span class="hint" id="usage-sess-count">按输入 + 输出合计</span>
+              </div>
+              <div id="usage-top-sessions"></div>
+            </div>
+            <div class="card rank-card">
+              <div class="card-head">
+                <h2>用户消耗 Top</h2>
+                <span class="hint" id="usage-user-count">按发言人聚合</span>
+              </div>
+              <div id="usage-top-users"></div>
+            </div>
+            <div class="card rank-card rank-card-wide">
+              <div class="card-head">
+                <h2>模型消耗 Top</h2>
+                <span class="hint" id="usage-model-count">按 token 从多到少</span>
+              </div>
+              <div id="usage-top-models"></div>
+            </div>
+            <div class="card rank-card rank-card-wide">
+              <div class="card-head">
+                <h2>实际触发工具 Top</h2>
+                <span class="hint" id="usage-tool-count">按触发次数排序（多工具同链均摊消耗）</span>
+              </div>
+              <div id="usage-top-tools"></div>
+            </div>
+            <div class="card rank-card rank-card-wide">
+              <div class="card-head">
+                <h2>僵尸工具 · 从未触发</h2>
+                <span class="hint" id="usage-zombie-count">注入了定义但一次都没被调用</span>
+              </div>
+              <div id="usage-top-zombies"></div>
+            </div>
+          </div>
+          <div class="rank-note" id="usage-model-note"></div>
+
+          <div class="card note-card">
+            <div class="card-head"><h2>这些数字从哪来</h2><span class="hint">实际用量优先</span></div>
+            <p class="note-text">
+              每一轮模型运行结束后记一条流水，这里的曲线和排行都从流水里聚合。
+              <strong>输入（命中缓存）</strong>是走缓存、单价更便宜的 token；
+              <strong>输入（未命中缓存）</strong>是全新计算的 token；<strong>输出</strong>是模型生成的 token。
+              模型没返回用量的那几轮，按文本估算补上，并在指标里标出估算条数。
+              模型榜用的是模型自报的名字，所以能看到每个模型各花了多少、平均慢不慢。
+              <strong>僵尸工具</strong>是注入了工具定义却一次都没被调用的工具：定义每轮都进 prompt，纯浪费，考虑禁掉。
+              点「¥ 费用视角」后排行按费用排序（单价在「全部总账」页填，保存在本地浏览器）。
+            </p>
+          </div>
+        </section>
+
+        <section id="panel-shadow" class="view" role="tabpanel">
+          <div class="tiles kpi-grid kpi-4" id="shadow-tiles"></div>
+
+          <div class="card note-card">
+            <div class="card-head"><h2>这些 token 不是你发消息产生的</h2><span class="hint">来自 AstrBot 总账 · 只读 · 每 30 秒自动刷新</span></div>
+            <p class="note-text">
+              你在「聊天消耗」里看到的是记账本记下的对话。这里是记账本<strong>没记到</strong>的那部分 ——
+              插件自己在后台调模型（从绫、表情包、鱼的心这些），以及你聊天时工具调用链里被漏掉的中间轮。
+              AstrBot 总账里每一条请求都有记录，数字和 AstrBot 自带的统计对得上。
+            </p>
+          </div>
+
+          <div class="card shadow-summary">
+            <div class="shadow-sum-head">
+              <div>
+                <div class="shadow-sum-label" id="shadow-total-label">后台消耗</div>
+                <div class="shadow-sum-value" id="shadow-total">—</div>
+              </div>
+              <div class="shadow-sum-today">今天 <b id="shadow-today">—</b></div>
+            </div>
+            <div class="split-bar" id="shadow-split-bar"></div>
+            <div class="split-legend" id="shadow-split-legend"></div>
+            <div class="shadow-note" id="shadow-note"></div>
+          </div>
+
+          <div class="rank-toolbar">
+            <div class="rank-toolbar-left">
+              <span class="rank-toolbar-title">后台调用排行榜</span>
+              <span class="hint" id="shadow-rank-hint">切换「今天」快速排查当日后台异常增量</span>
+            </div>
+            <div class="rank-toolbar-actions">
+              <div class="range-chips rank-chips" data-shadow-scope>
+                <button class="chip active" data-scope="all" type="button">全部</button>
+                <button class="chip" data-scope="today" type="button">今天</button>
+              </div>
+            </div>
+          </div>
+          <div class="usage-rank-grid shadow-rank-grid">
+            <div class="card rank-card">
+              <div class="card-head">
+                <h2>哪个插件在后台用</h2>
+                <span class="hint" id="shadow-src-count">按 token 从多到少</span>
+              </div>
+              <div id="shadow-by-source"></div>
+            </div>
+            <div class="card rank-card">
+              <div class="card-head">
+                <h2>后台调用了哪些模型</h2>
+                <span class="hint" id="shadow-model-count">按 token 从多到少</span>
+              </div>
+              <div id="shadow-by-model"></div>
+            </div>
+          </div>
+
+          <div class="card note-card">
+            <div class="card-head"><h2>「工具循环中间轮」是什么</h2><span class="hint">记账本漏记的部分</span></div>
+            <p class="note-text">
+              你聊天时，模型每决定调一次工具，就要把工具结果带回去<strong>重新发一次请求</strong>。
+              记账本只在最后一轮记一条，中间这些轮次没记上 —— 它们其实是你自己的对话花掉的，只是没进账。
+              这块是「AstrBot 总共 − 记账本记到」算出来的差值，所以定位不到具体是哪次对话；
+              失败重试的请求也落在里面。
+            </p>
+          </div>
+
+
+
+          <div class="card trend-card" data-trend="hidden">
+            <div class="card-head">
+              <div class="card-title">
+                <h2>后台消耗走势</h2>
+                <p class="card-sub">每天记账本没记到的调用花了多少：插件自己调的、工具循环中间轮、查不到来源</p>
+              </div>
+              <div class="trend-controls">
+                <div class="range-chips" data-trend-mode>
+                  <button class="chip active" data-mode="line" type="button">平滑曲线</button>
+                  <button class="chip" data-mode="stack" type="button">堆叠构成</button>
+                </div>
+                <div class="range-chips" data-trend-range>
+                  <button class="chip" data-days="7" type="button">近 7 天</button>
+                  <button class="chip active" data-days="14" type="button">近 14 天</button>
+                  <button class="chip" data-days="30" type="button">近 30 天</button>
+                </div>
+              </div>
+            </div>
+            <div class="trend-legend" data-trend-legend></div>
+            <div class="trend-wrap">
+              <div class="trend-plot" data-trend-plot>
+                <div class="empty">还没有运行流水，让机器人跑几轮就有了。</div>
+              </div>
+              <div class="trend-tip" data-trend-tip hidden></div>
+            </div>
+            <div class="trend-foot">
+              <span data-trend-label>—</span>
+              <span class="hint">虚线为区间日均 · 最高点已标出峰值</span>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-total" class="view" role="tabpanel">
+          <div class="tiles kpi-grid kpi-4" id="total-tiles"></div>
+
+          <div class="card trend-card" data-trend="total">
+            <div class="card-head">
+              <div class="card-title">
+                <h2>全部总账走势</h2>
+                <p class="card-sub">聊天消耗 + 后台消耗，也就是模型真正花掉的全部</p>
+              </div>
+              <div class="trend-controls">
+                <div class="range-chips" data-trend-mode>
+                  <button class="chip active" data-mode="line" type="button">平滑曲线</button>
+                  <button class="chip" data-mode="stack" type="button">堆叠构成</button>
+                </div>
+                <div class="range-chips" data-trend-range>
+                  <button class="chip" data-days="7" type="button">近 7 天</button>
+                  <button class="chip active" data-days="14" type="button">近 14 天</button>
+                  <button class="chip" data-days="30" type="button">近 30 天</button>
+                </div>
+              </div>
+            </div>
+            <div class="trend-legend" data-trend-legend></div>
+            <div class="trend-wrap">
+              <div class="trend-plot" data-trend-plot>
+                <div class="empty">还没有运行流水，让机器人跑几轮就有了。</div>
+              </div>
+              <div class="trend-tip" data-trend-tip hidden></div>
+            </div>
+            <div class="trend-foot">
+              <span data-trend-label>—</span>
+              <span class="hint">虚线为区间日均 · 最高点已标出峰值</span>
+            </div>
+            <div class="trend-extra" id="total-trend-extra"></div>
+          </div>
+
+          <div class="card table-card">
+            <div class="card-head">
+              <h2>按天对账</h2>
+              <span class="hint" id="shadow-day-sub">—</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="shadow-table">
+                <thead>
+                  <tr>
+                    <th class="col-time">日期</th>
+                    <th class="col-num">AstrBot 真实总账</th>
+                    <th class="col-num">聊天消耗</th>
+                    <th class="col-num">后台消耗</th>
+                  </tr>
+                </thead>
+                <tbody id="shadow-rows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-ctx" class="view" role="tabpanel">
+          <div class="card note-card">
+            <div class="card-head"><h2>这三个数怎么读</h2><span class="hint">估算值 · 误差约 ±10%</span></div>
+            <p class="note-text">
+              <strong>存储历史</strong>是会话对话里保存的全部消息；<strong>本轮载入</strong>是这轮请求真正带进上下文的部分；
+              差出来的<strong>未载入</strong>就是没发给模型的（被裁剪、上下文压缩，或被标记为不保存的消息排除）。
+            </p>
+          </div>
+          <div class="card table-card">
+            <div class="card-head">
+              <h2>载入明细</h2>
+              <span class="hint">条数和 token 一起看</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="ctx-table">
+                <thead>
+                  <tr>
+                    <th class="col-session">会话</th>
+                    <th class="col-num">存储历史</th>
+                    <th class="col-num">本轮载入</th>
+                    <th class="col-num">未载入</th>
+                    <th class="col-load">载入占比</th>
+                    <th class="col-time">更新时间</th>
+                  </tr>
+                </thead>
+                <tbody id="ctx-rows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-history" class="view" role="tabpanel">
+          <div class="card hist-toolbar">
+            <div class="card-head">
+              <h2>运行流水</h2>
+              <div class="keep-box">
+                <span class="hint">保留</span>
+                <input id="keep-days" class="keep-input" type="number" min="0" max="365" step="1" value="30" />
+                <span class="hint">天</span>
+                <button id="keep-save" class="ghost" type="button">保存</button>
+                <button id="hist-export" class="ghost" type="button">导出表格</button>
+              </div>
+            </div>
+            <div class="date-bar">
+              <div class="date-chips" id="date-chips"></div>
+              <select class="date-more" id="date-more" aria-label="查看更早的日期"></select>
+            </div>
+            <div class="filter-bar" id="hist-filters" aria-label="按会话类型筛选">
+              <button class="chip active" data-type="all" type="button">全部 <span class="n"></span></button>
+              <button class="chip" data-type="group" type="button">群聊 <span class="n"></span></button>
+              <button class="chip" data-type="private" type="button">私聊 <span class="n"></span></button>
+              <button class="chip" data-type="unknown" type="button">其他 <span class="n"></span></button>
+            </div>
+          </div>
+
+          <div class="hist-grid">
+            <div class="card sess-card">
+              <div class="card-head">
+                <h2>会话</h2>
+                <span class="hint" id="hist-sess-count">—</span>
+              </div>
+              <input class="search-input hist-sess-search" id="hist-sess-search" type="search" placeholder="筛选当天会话或群号…" autocomplete="off" />
+              <div class="sess-list" id="hist-sess-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>运行流水</h2>
+                <span class="hint" id="hist-detail-sub">点左栏会话查看</span>
+              </div>
+              <div class="hist-runs" id="hist-runs"></div>
+            </div>
+
+            <div class="hist-side">
+              <div class="card">
+                <div class="card-head">
+                  <h2>该会话 token 走势</h2>
+                  <span class="hint">最近 14 天 · 输入 token</span>
+                </div>
+                <div class="mini" id="hist-trend"></div>
+                <div class="mini-x"><span id="hist-trend-from">—</span><span id="hist-trend-to">今天</span></div>
+                <div class="kv"><span id="hist-today-label">选中日期输入 token</span><b id="hist-today-prompt">—</b></div>
+                <div class="kv"><span id="hist-today-comp-label">选中日期输出 token</span><b id="hist-today-comp">—</b></div>
+                <div class="kv"><span>缓存命中率</span><b id="hist-hit-rate">—</b></div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2>活跃时段</h2>
+                  <span class="hint" id="hour-chart-sub">该会话 · 选中日期</span>
+                </div>
+                <div class="hour-chart" id="hour-chart"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2>流水文件</h2>
+                  <span class="hint">history.jsonl</span>
+                </div>
+                <div class="kv"><span>流水条数</span><b id="hist-total">—</b></div>
+                <div class="kv"><span>文件大小</span><b id="hist-bytes">—</b></div>
+                <div class="kv"><span>平均单条</span><b id="hist-avg">—</b></div>
+                <div class="kv"><span>一天预计</span><b id="hist-proj">—</b></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card note-card">
+            <div class="card-head"><h2>按天保留，最旧的整天先删</h2><span class="hint">自己填天数，点保存就生效</span></div>
+            <p class="note-text">
+              每次模型运行在 <code>history.jsonl</code> 记一行（约 1 KB/条）。保留天数写多少就留多少天，
+              <strong>超期的数据从最旧的那天开始整天整天删</strong>；顶部日期按钮切到任意一天，分类按钮只看群聊或私聊，
+              点左栏会话看它的每一条运行明细。设 0 天 = 不记录流水。另有磁盘保险丝（10 万条硬上限），正常碰不到。
+            </p>
+          </div>
+        </section>
+
+        <section id="panel-storage" class="view" role="tabpanel">
+          <div class="tiles" id="storage-stats"></div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>记录格式：旧版 vs 现在</h2>
+              <span class="hint">v0.3.0 → v0.4.x · 旧记录会在下次请求时自动升级</span>
+            </div>
+            <div class="format-grid">
+              <div class="format-col">
+                <div class="detail-title">旧版 v0.3.0 保存的</div>
+                <ul class="format-list">
+                  <li>会话标识 <code>umo / display / sender_id / platform / updated_at</code></li>
+                  <li>估算分段 <code>estimate</code>（系统/历史/注入/当前/工具/合计）</li>
+                  <li>实际用量 <code>actual</code>（prompt / completion）</li>
+                  <li>工具明细 <code>tools[]</code>（名/估算/来源）</li>
+                  <li>历史统计 <code>history_messages / history_chars</code></li>
+                  <li class="fmt-remove">冗余字段 <code>contexts_count</code>（与 history_messages 同值）</li>
+                </ul>
+              </div>
+              <div class="format-col">
+                <div class="detail-title">现在 v0.4.x 的变化</div>
+                <ul class="format-list">
+                  <li class="fmt-add">新增 <code>cache</code> —— 缓存命中 / 未命中 / 命中率（A）</li>
+                  <li class="fmt-add">新增 <code>ctx_load</code> —— 存储 / 载入 / 未载入 × 条数/token（B）</li>
+                  <li class="fmt-remove">移除 <code>contexts_count</code>（冗余）</li>
+                  <li>其余字段沿用，单条体积净增约 238 字节（722 → 960 B）</li>
+                  <li>工具调用链记最后一次请求，耗时记整条链</li>
+                </ul>
+              </div>
+            </div>
+            <div class="format-stats">
+              <span>当前文件：<b id="stat-fresh" class="hit">—</b> 条新格式 · <b id="stat-legacy">—</b> 条旧格式</span>
+              <span>平均每条 <b id="stat-avg">—</b> · 最大单条 <b id="stat-maxrec">—</b> · 满载预计 <b id="stat-proj">—</b></span>
+            </div>
+          </div>
+
+          <div class="card note-card">
+            <div class="card-head"><h2>记录是怎么滚动的 · 文件会很大吗</h2><span class="hint">records.json + meta.json</span></div>
+            <p class="note-text">
+              每轮请求落盘一次，只留每个会话最近一轮。超出上限的旧会话按最久未更新挤掉，计入「累计丢弃」。
+              「清空记录」会同时清零这些统计。重启后记录仍在，但不会补录重启前的请求。
+              <br /><strong>体积不用愁</strong>：普通记录约 1 KB/条，带几十个工具的重记录约 4 KB/条；
+              默认上限 50 条满载约 50 KB，就算把上限拉到 500 条、全是重记录，也就 2 MB 上下 —— 比一张截图还小。
+            </p>
+          </div>
+        </section>
+
+        <footer class="foot">
+          工具与历史占用按文本估算，总量以输入 token 为准。图片按视觉块基准（512 token/张）估算补偿。
+          每个会话保留最近一轮上下文快照；多轮工具调用链自动累加整链真实 token 与触发工具。
+        </footer>
+      </main>
+    </div>
+
+    <div class="dialog-backdrop" id="confirm-backdrop" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 id="confirm-title">清空所有记录？</h2>
+        <p>会同时清零「累计丢弃」统计。此操作不可恢复。</p>
+        <div class="dialog-actions">
+          <button class="ghost" id="confirm-cancel" type="button">取消</button>
+          <button class="ghost danger solid" id="confirm-ok" type="button">清空</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <script type="module" src="./app.js?v=171"></script>
+  </body>
+</html>

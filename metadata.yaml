@@ -1,8 +1,8 @@
 name: astrbot_plugin_context_inspector
-desc: 查看每个会话当前上下文占用（真实 prompt token）、prompt 缓存命中、上下文载入、各工具定义 token 估算，以及主库里那些没记到的调用（偷偷用的）
-short_desc: 上下文、缓存、工具 token 记账 + 偷偷用的部分
-version: "1.3.6"
-author: local
+desc: 把每一轮模型调用的账算清楚：聊天消耗、后台偷跑、工具定义、缓存命中、上下文载入、僵尸工具与费用估算，一页看清 AstrBot 到底花了多少 token
+short_desc: 聊天/后台/总账 token 记账 + 缓存命中 + 僵尸工具，一页看清钱花在哪
+version: 1.7.2
+author: konghuerliu
 display_name: Token 记账本
 category: utility
 tags:
