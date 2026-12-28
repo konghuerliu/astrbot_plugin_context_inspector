@@ -1,0 +1,22 @@
+name: astrbot_plugin_context_inspector
+desc: 把每一轮模型调用的账算清楚：聊天消耗、后台偷跑、工具定义、缓存命中、上下文载入、僵尸工具与费用估算，一页看清 AstrBot 到底花了多少 token
+short_desc: 聊天/后台/总账 token 记账 + 缓存命中 + 僵尸工具，一页看清钱花在哪
+version: 2.2.5
+author: konghuerliu
+display_name: Token 记账本
+category: utility
+tags:
+  - 上下文
+  - token
+  - 工具
+  - 缓存
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - qq_official_webhook
+  - webchat
+astrbot_version: ">=4.24.1"
+views:
+  - name: inspector
+    target: plugin_page
+    title: Token 记账本

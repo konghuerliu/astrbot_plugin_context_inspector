@@ -12,5 +12,48 @@
     "type": "int",
     "default": 30,
     "slider": {"min": 0, "max": 365, "step": 1}
+  },
+  "budget_daily": {
+    "description": "每日费用预算（元）",
+    "hint": "按模型单价估算的每日花费超过这个数时，页面顶部变红提醒并记一条日志。0 = 不设预算。",
+    "type": "float",
+    "default": 0
+  },
+  "budget_monthly": {
+    "description": "每月费用预算（元）",
+    "hint": "按模型单价估算的每月花费超过这个数时提醒。0 = 不设预算。",
+    "type": "float",
+    "default": 0
+  },
+  "budget_push": {
+    "description": "超预算时主动推送提醒",
+    "hint": "打开后，每次记录到新的模型调用都会顺带看一眼预算（最多 2 分钟一次）。超出日/月预算时给下面填的会话发一条消息，每档每天只提醒一次。需要先设置日预算或月预算，并填好推送目标。",
+    "type": "bool",
+    "default": false
+  },
+  "budget_push_umo": {
+    "description": "超预算提醒发到哪个会话（unified_msg_origin）",
+    "hint": "形如 aiocqhttp:group:123456 或 aiocqhttp:FriendMessage:QQ号。留空 = 发到最近一次发送「看汇总」的那个会话（用户先在群里发一次关键词即可自动记住）。",
+    "type": "string",
+    "default": ""
+  },
+  "auto_backup": {
+    "description": "每天自动备份数据",
+    "hint": "每天第一次写入流水/记录时，把 records.json、history.jsonl、daily.json、prices.json、meta.json 打包到插件数据目录的 backup/ 下。",
+    "type": "bool",
+    "default": true
+  },
+  "backup_keep": {
+    "description": "备份最多保留份数",
+    "hint": "超过份数时删掉最旧的备份 zip。",
+    "type": "int",
+    "default": 7,
+    "slider": {"min": 1, "max": 60, "step": 1}
+  },
+  "report_qq": {
+    "description": "可按需查看消耗汇总的 QQ 号",
+    "hint": "填了才启用：只有这些 QQ 在聊天里发「看汇总 / 账单汇总 / 消耗汇总 / 看账单 / 看消耗 / 看花费 / 看费用 / 费用汇总」等关键词时，机器人才回复最近消耗汇总（本地匹配，不消耗模型 token；平时不会主动推送，超预算提醒单独由「超预算时主动推送提醒」控制）；留空 = 不响应。多个 QQ 用逗号或空格分隔。\n另：任何会话都可发「/会话用量」看本会话近 24 小时用量，「/会话用量 明细」看本轮上下文构成，不需要填这里。",
+    "type": "string",
+    "default": ""
   }
 }

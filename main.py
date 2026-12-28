@@ -8,12 +8,14 @@
 """
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -22,6 +24,14 @@ from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
+
+try:  # MessageChain 在部分老版本里不从 astrbot.api.event 导出
+    from astrbot.api.event import MessageChain
+except Exception:  # pragma: no cover
+    try:
+        from astrbot.core.message.message_event_result import MessageChain
+    except Exception:
+        MessageChain = None
 from astrbot.api.star import Context, Star, StarTools, register
 
 PLUGIN_NAME = "astrbot_plugin_context_inspector"
@@ -33,12 +43,13 @@ IMAGE_EST_TOKENS = 512  # 单张图片视觉 token 估算补偿基准
 SAVE_DEBOUNCE_SEC = 1.5  # 高频请求防抖落盘延迟（秒）
 HISTORY_VIEW_LIMIT = 200  # 单次接口返回的流水条数上限
 HISTORY_HARD_CAP = 100000  # 流水绝对上限（磁盘保险丝，一般碰不到）
-HISTORY_CACHE_MAX_BYTES = 16 * 1024 * 1024  # 解析结果只在文件小于这个体积时缓存，避免长期占内存
+HISTORY_CACHE_MAX_BYTES = 128 * 1024 * 1024  # 解析结果只在文件小于这个体积时缓存，避免长期占内存
 RANK_LIMIT = 200  # 会话/用户消耗榜最多返回多少条（界面自己滚动）
 SHADOW_DAYS_MAX = 365  # 偷偷用的最多回溯多少天
 USAGE_CACHE_MAX = 8  # usage 聚合缓存多少个（文件指纹 + 筛选）组合，流水一变自动失效
-TOOLS_REF_MAX = 200  # 工具定义按 hash 存几份（每个会话的工具集基本固定，几十份足够）
+TOOLS_REF_MAX = 500  # 工具定义按 hash 存几份，超了淘汰「最久没被登记」的那套（最近用过的保留）
 DB_ROWS_TTL = 30  # 主库 chat_request_stats 查询结果的复用秒数（shadow 与 trend 共用一次查询）
+BUDGET_PUSH_COOLDOWN = 120  # 超预算主动推送的检查间隔（秒），避免每条流水都算一遍
 
 # on_agent_done 是唯一能看到「整条工具链跑了几轮」的地方：
 # on_llm_response 只在最终无工具回复时触发，工具中间轮不会触发。
@@ -300,6 +311,243 @@ def _row_cost(
     return (u * pin + c * pcache + o * pout) / 1_000_000
 
 
+# ---------- 单价（按模型可单独定价）与长期按天账本 ----------
+
+PRICE_FIELDS = ("in", "cache", "out")
+DAILY_LEDGER_VERSION = 1
+DAILY_LEDGER_MAX_MODELS = 500
+PRICES_VERSION = 1
+
+# 内置常见模型单价预设（元 / 百万 token：输入未命中 / 缓存命中 / 输出）。
+# 按模型名（去掉 provider/ 前缀后）包含的前缀模糊匹配，取最长匹配；
+# 用户填写的模型单价 > 用户默认单价 > 内置预设。数值为常见公开报价的近似值，可在界面覆盖。
+PRICE_PRESETS: tuple[tuple[str, float, float, float], ...] = (
+    ("deepseek-reasoner", 4.0, 1.0, 16.0),
+    ("deepseek-r1", 4.0, 1.0, 16.0),
+    ("deepseek-v3", 2.0, 0.5, 8.0),
+    ("deepseek-chat", 2.0, 0.5, 8.0),
+    ("deepseek", 2.0, 0.5, 8.0),
+    ("gpt-4o-mini", 1.05, 0.53, 4.2),
+    ("gpt-4o", 17.5, 8.75, 70.0),
+    ("gpt-4.1-mini", 2.8, 0.7, 11.2),
+    ("gpt-4.1", 14.0, 3.5, 56.0),
+    ("gpt-4-turbo", 70.0, 35.0, 210.0),
+    ("gpt-3.5", 3.5, 1.75, 10.5),
+    ("gpt-5-mini", 1.75, 0.18, 14.0),
+    ("gpt-5", 8.75, 0.88, 70.0),
+    ("o4-mini", 7.7, 1.93, 30.8),
+    ("o3-mini", 7.7, 1.93, 30.8),
+    ("o3", 14.0, 3.5, 56.0),
+    ("o1-mini", 7.7, 3.85, 30.8),
+    ("o1", 105.0, 52.5, 420.0),
+    ("gemini-2.5-pro", 8.75, 2.19, 70.0),
+    ("gemini-2.5-flash", 2.1, 0.53, 17.5),
+    ("gemini-2.0-flash", 0.7, 0.18, 2.8),
+    ("gemini-1.5-pro", 8.75, 2.19, 35.0),
+    ("gemini-1.5-flash", 0.53, 0.13, 2.1),
+    ("gemini", 2.1, 0.53, 17.5),
+    ("claude-3-5-haiku", 5.6, 0.56, 28.0),
+    ("claude-3-5-sonnet", 21.0, 2.1, 105.0),
+    ("claude-sonnet", 21.0, 2.1, 105.0),
+    ("claude-opus", 105.0, 10.5, 525.0),
+    ("claude-haiku", 5.6, 0.56, 28.0),
+    ("claude", 21.0, 2.1, 105.0),
+    ("qwen-max", 2.4, 0.6, 9.6),
+    ("qwen-plus", 0.8, 0.2, 2.0),
+    ("qwen-turbo", 0.3, 0.075, 0.6),
+    ("qwen-long", 0.5, 0.1, 2.0),
+    ("qwen3", 1.0, 0.25, 4.0),
+    ("qwen", 0.8, 0.2, 2.0),
+    ("glm-4-plus", 5.0, 1.0, 5.0),
+    ("glm-4-flash", 0.0, 0.0, 0.0),
+    ("glm-4", 2.0, 0.5, 8.0),
+    ("glm", 2.0, 0.5, 8.0),
+    ("kimi", 2.0, 0.5, 10.0),
+    ("moonshot", 2.0, 0.5, 10.0),
+    ("minimax", 1.0, 0.2, 8.0),
+    ("doubao", 0.8, 0.2, 2.0),
+    ("hunyuan", 0.8, 0.2, 2.0),
+    ("ernie", 0.8, 0.2, 2.0),
+    ("mistral", 2.5, 0.5, 10.0),
+    ("llama", 2.5, 0.5, 10.0),
+)
+
+
+def _price_presets_payload() -> list[dict]:
+    """内置单价预设（给前端 priceFor 同口径使用）。"""
+    return [{"prefix": p, "in": i, "cache": c, "out": o} for p, i, c, o in PRICE_PRESETS]
+
+
+def _preset_for(model: Any) -> tuple[float, float, float] | None:
+    """按模型名前缀模糊匹配内置单价预设；取最长匹配，匹配不到返回 None。"""
+    name = str(model or "").strip().lower()
+    if not name:
+        return None
+    tail = name.rsplit("/", 1)[-1]
+    best: tuple[float, float, float] | None = None
+    best_len = 0
+    for prefix, pin, pcache, pout in PRICE_PRESETS:
+        if prefix in tail and len(prefix) > best_len:
+            best = (pin, pcache, pout)
+            best_len = len(prefix)
+    return best
+
+
+def _price_num(value: Any) -> float:
+    """单价只接受非负有限数，坏值按 0。"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if f != f or f in (float("inf"), float("-inf")) or f < 0:
+        return 0.0
+    return min(f, 1e9)
+
+
+def _sanitize_prices(raw: Any) -> dict:
+    """把单价设置整理成 {"default": {"in","cache","out"}, "models": {模型: {...}}}。
+
+    模型条目里没填的字段留空，计价时回退到默认单价；
+    扁平写法 {"in":..,"cache":..,"out":..} 兼容成默认单价。
+    """
+    out: dict = {"default": {"in": 0.0, "cache": 0.0, "out": 0.0}, "models": {}}
+    if not isinstance(raw, dict):
+        return out
+    default = raw.get("default")
+    if isinstance(default, dict):
+        for k in PRICE_FIELDS:
+            out["default"][k] = _price_num(default.get(k))
+    elif any(k in raw for k in PRICE_FIELDS):
+        for k in PRICE_FIELDS:
+            out["default"][k] = _price_num(raw.get(k))
+    models = raw.get("models")
+    if isinstance(models, dict):
+        for name, val in list(models.items())[:DAILY_LEDGER_MAX_MODELS]:
+            key = str(name or "").strip()[:128]
+            if not key or not isinstance(val, dict):
+                continue
+            entry: dict = {}
+            for k in PRICE_FIELDS:
+                if k in val and val.get(k) not in (None, ""):
+                    entry[k] = _price_num(val.get(k))
+            if entry:
+                out["models"][key] = entry
+    return out
+
+
+def _price_for(prices: dict, model: Any = None) -> tuple[float, float, float]:
+    """某个模型的实际单价（元 / 百万 token）：模型条目 > 用户默认单价 > 内置预设。"""
+    default = prices.get("default") if isinstance(prices, dict) else None
+    default = default if isinstance(default, dict) else {}
+    key = str(model or "").strip()
+    models = prices.get("models") if isinstance(prices, dict) else None
+    entry = models.get(key) if isinstance(models, dict) and key else None
+    entry = entry if isinstance(entry, dict) else {}
+    preset = _preset_for(key)
+    preset = preset or (0.0, 0.0, 0.0)
+    idx = {"in": 0, "cache": 1, "out": 2}
+
+    def pick(name: str) -> float:
+        if name in entry:
+            return _price_num(entry.get(name))
+        dv = _price_num(default.get(name))
+        if dv > 0:
+            return dv
+        return preset[idx[name]]
+
+    return (pick("in"), pick("cache"), pick("out"))
+
+
+def _has_prices(prices: dict) -> bool:
+    """内置预设或默认/模型单价任一有值就算「有单价」（内置预设让它开箱即用）。"""
+    if PRICE_PRESETS:
+        return True
+    if not isinstance(prices, dict):
+        return False
+    default = prices.get("default") or {}
+    if any(_price_num(default.get(k)) > 0 for k in PRICE_FIELDS):
+        return True
+    for entry in (prices.get("models") or {}).values():
+        if isinstance(entry, dict) and any(_price_num(entry.get(k)) > 0 for k in PRICE_FIELDS):
+            return True
+    return False
+
+
+def _cost_of_row(row: Any, prices: dict, model: Any = None) -> float:
+    """一行的费用：有 models 拆分就逐模型计价，否则按行上的 model（或给定 model）计价。"""
+    if not isinstance(row, dict):
+        return 0.0
+    models = row.get("models")
+    if isinstance(models, dict) and models:
+        total = 0.0
+        for mname, m in models.items():
+            if not isinstance(m, dict):
+                continue
+            total += _row_cost(
+                int(m.get("prompt_tokens") or 0),
+                int(m.get("cached_tokens") or 0),
+                int(m.get("completion_tokens") or 0),
+                _price_for(prices, mname),
+            )
+        return total
+    return _row_cost(
+        int(row.get("prompt_tokens") or 0),
+        int(row.get("cached_tokens") or 0),
+        int(row.get("completion_tokens") or 0),
+        _price_for(prices, model or row.get("model")),
+    )
+
+
+def _fmt_tokens(n: Any, decimals: int = 1) -> str:
+    """token 数转成「万 / 亿」的短写法，聊天里好读。"""
+    try:
+        v = int(n or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v >= 100_000_000:
+        return f"{v / 100_000_000:.2f}亿"
+    if v >= 10_000:
+        return f"{v / 10_000:.{max(0, min(4, int(decimals)))}f}万"
+    return str(v)
+
+
+def _sanitize_daily_row(raw: Any) -> dict:
+    """把长期账本的一天整理成固定结构；坏数据按 0 处理。"""
+
+    def _int(v: Any) -> int:
+        try:
+            return max(0, int(v or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    row = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "uncached_tokens": 0,
+        "runs": 0,
+        "cache_runs": 0,
+        "models": {},
+    }
+    if not isinstance(raw, dict):
+        return row
+    for k in ("prompt_tokens", "completion_tokens", "cached_tokens", "uncached_tokens", "runs", "cache_runs"):
+        row[k] = _int(raw.get(k))
+    models = raw.get("models")
+    if isinstance(models, dict):
+        for name, m in list(models.items())[:DAILY_LEDGER_MAX_MODELS]:
+            key = str(name or "").strip()[:128] or "没记到模型名"
+            if not isinstance(m, dict):
+                continue
+            row["models"][key] = {
+                "prompt_tokens": _int(m.get("prompt_tokens")),
+                "completion_tokens": _int(m.get("completion_tokens")),
+                "cached_tokens": _int(m.get("cached_tokens")),
+                "runs": _int(m.get("runs")),
+            }
+    return row
+
+
 # ---------- 会话分类：群聊 / 私聊 / 用户 ----------
 
 
@@ -335,6 +583,8 @@ def _normalize_record(obj: dict) -> dict:
     - sender_name：这轮消息的发送者（用户维度）
     - session_label：会话展示名，群聊显示「群 <群号>」，私聊显示对方昵称
     """
+    # 返回副本：调用方可能把缓存里的 dict 直接传进来，不能改共享缓存
+    obj = dict(obj)
     obj.setdefault("umo", "")
     chat_type = _infer_chat_type(obj)
     obj["chat_type"] = chat_type
@@ -352,6 +602,86 @@ def _normalize_record(obj: dict) -> dict:
         else:
             obj["session_label"] = str(obj.get("display") or obj.get("umo") or "")
     return obj
+
+
+def _valid_date(value: Any) -> str:
+    """校验 YYYY-MM-DD（必须是真实存在的日期）；不合法返回空串。"""
+    text = str(value or "").strip()
+    if (
+        len(text) == 10
+        and text[4] == "-"
+        and text[7] == "-"
+        and text[:4].isdigit()
+        and text[5:7].isdigit()
+        and text[8:].isdigit()
+    ):
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            return ""
+        return text
+    return ""
+
+
+def _obj_date(obj: Any) -> str:
+    """一条流水的日期（YYYY-MM-DD），取不到时返回「未知日期」。"""
+    d = str(_get(obj, "updated_at") or "")
+    return (d[:10] if len(d) >= 10 and d[4] == "-" else None) or "未知日期"
+
+
+def _date_in_range(d: str, date_from: str, date_to: str) -> bool:
+    """日期是否落在 [date_from, date_to] 内；「未知日期」不参与区间。"""
+    if d == "未知日期":
+        return False
+    if date_from and d < date_from:
+        return False
+    if date_to and d > date_to:
+        return False
+    return True
+
+
+def _index_by_date(objs: list[dict]) -> dict[str, list[dict]]:
+    """把流水按 updated_at 的日期分桶（只存引用，不复制内容）。
+
+    大流水下「只要最近 31 天」这类查询不必再扫整份文件，直接取几天的桶即可。
+    """
+    index: dict[str, list[dict]] = {}
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        index.setdefault(str(obj.get("updated_at") or "")[:10], []).append(obj)
+    return index
+
+
+def _session_key(obj: Any) -> str:
+    """一条流水归属的会话键；旧记录没有 umo 时归到「（无会话）」一组，别让它从明细里消失。"""
+    return str(_get(obj, "umo") or "").strip() or "（无会话）"
+
+
+def _history_match(obj: Any, chat_type: str = "all", model: str = "", keyword: str = "") -> bool:
+    """流水筛选：会话类型 / 模型 / 关键词（会话名、用户、模型、工具、会话 ID 任一包含即命中）。"""
+    if chat_type != "all" and _infer_chat_type(obj) != chat_type:
+        return False
+    if model and str(_get(obj, "model") or "") != model:
+        return False
+    kw = (keyword or "").strip().lower()
+    if kw:
+        hay = [
+            _get(obj, "session_label") or "",
+            _get(obj, "display") or "",
+            _get(obj, "umo") or "",
+            _get(obj, "sender_name") or "",
+            _get(obj, "sender_id") or "",
+            _get(obj, "model") or "",
+        ]
+        called = _get(obj, "called_tools") or []
+        if isinstance(called, list):
+            hay.extend(called)
+        elif isinstance(called, str):
+            hay.append(called)
+        if not any(kw in str(s).lower() for s in hay):
+            return False
+    return True
 
 
 # ---------- A：缓存命中 / 未命中 ----------
@@ -689,7 +1019,7 @@ def _local_since_utc(days: int) -> tuple[datetime, str]:
     name=PLUGIN_NAME,
     desc="聊天/后台/总账 token 记账 + 缓存命中 + 僵尸工具，一页看清钱花在哪",
     author="konghuerliu",
-    version="1.7.2",
+    version="2.2.5",
 )
 class ContextInspectorPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -700,17 +1030,40 @@ class ContextInspectorPlugin(Star):
         self._meta_file = Path(data_dir) / "meta.json"
         self._history_file = Path(data_dir) / "history.jsonl"
         self._tools_ref_file = Path(data_dir) / "tools_refs.json"
+        self._daily_file = Path(data_dir) / "daily.json"
+        self._prices_file = Path(data_dir) / "prices.json"
+        self._backup_dir = Path(data_dir) / "backup"
         self._records: OrderedDict[str, dict] = OrderedDict()
         self._dropped_total = 0
         self._saved_at = ""
         self._history_count = 0
         self._history_cache: dict | None = None
+        self._history_first_date: str | None = None
+        # 读盘 / 聚合已经挪到线程池执行（不占 AstrBot 事件循环），
+        # 这里用可重入锁保证同一时刻只有一个线程在解析流水、改缓存
+        self._history_lock = threading.RLock()
+        # 长期账本与记录落盘各用一把锁：账本可能被后台线程更新、也可能被事件循环的钩子更新
+        self._daily_lock = threading.RLock()
+        self._save_lock = threading.RLock()
+        self._backup_lock = threading.RLock()
         self._tools_refs: dict[str, list] | None = None
         self._db_rows_cache: dict | None = None
+        self._db_agg_cache: dict | None = None
         self._usage_cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._daily_ledger: dict[str, dict] = {}
+        self._prices: dict = _sanitize_prices(None)
         self._dirty = False
         self._save_timer: asyncio.TimerHandle | None = None
+        self._daily_dirty = False
+        self._daily_timer: asyncio.TimerHandle | None = None
+        self._budget_cache: dict | None = None
+        self._budget_warned: set[str] = set()
+        # 超预算主动推送：记住「上次在哪个会话发过看汇总」作为推送目标，并记录今天已经提醒过哪些档
+        self._push_file = Path(data_dir) / "push_state.json"
+        self._push_state: dict = {}
+        self._budget_push_at = 0.0
         self._load()
+        self._load_push_state()
         self._register_web_apis()
 
     # ---------- 配置与持久化 ----------
@@ -727,6 +1080,133 @@ class ContextInspectorPlugin(Star):
             return max(0, min(365, int(self.config.get("history_keep_days", 30))))
         except (TypeError, ValueError):
             return 30
+
+    def _budget_cfg(self) -> tuple[float, float]:
+        """日/月费用预算（元）；0 表示不设。"""
+        def num(key: str) -> float:
+            try:
+                v = float(self.config.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            if v != v or v < 0:
+                return 0.0
+            return min(v, 1e9)
+        return num("budget_daily"), num("budget_monthly")
+
+    def _auto_backup(self) -> bool:
+        try:
+            return bool(self.config.get("auto_backup", True))
+        except Exception:
+            return True
+
+    def _backup_keep(self) -> int:
+        try:
+            v = int(self.config.get("backup_keep", 7))
+        except (TypeError, ValueError):
+            v = 7
+        return max(1, min(60, v))
+
+    def _backup_files(self) -> list[Path]:
+        if not self._backup_dir.is_dir():
+            return []
+        try:
+            def key(p: Path):
+                try:
+                    return (p.stat().st_mtime, p.name)
+                except OSError:
+                    return (0.0, p.name)
+
+            return sorted(self._backup_dir.glob("backup-*.zip"), key=key, reverse=True)
+        except OSError:
+            return []
+
+    def _backup_info(self) -> dict:
+        files = self._backup_files()
+        if not files:
+            return {"last": "", "at": "", "count": 0, "bytes": 0}
+        try:
+            at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(files[0].stat().st_mtime))
+        except OSError:
+            at = ""
+        total = 0
+        for f in files:
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+        return {"last": files[0].name, "at": at, "count": len(files), "bytes": total}
+
+    def _write_backup(self, with_content: bool = False) -> dict:
+        """把核心数据文件打成一个 zip 放进 backup/，按 backup_keep 清理旧备份。"""
+        import base64
+        import zipfile
+        with self._backup_lock:
+            if getattr(self, "_backup_busy", False):
+                return {"ok": False, "error": "busy"}
+            self._backup_busy = True
+            try:
+                # 先把防抖中的状态刷盘，备份里才是最新数据（_save 触发的自动备份会被 busy 挡掉）
+                for flush in (self._save, self._save_daily, self._save_prices):
+                    try:
+                        flush()
+                    except Exception:
+                        pass
+                self._backup_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                name = f"backup-{stamp}.zip"
+                path = self._backup_dir / name
+                seq = 1
+                while path.exists():
+                    name = f"backup-{stamp}-{seq}.zip"
+                    path = self._backup_dir / name
+                    seq += 1
+                files = (
+                    self._file,
+                    self._history_file,
+                    self._daily_file,
+                    self._prices_file,
+                    self._meta_file,
+                )
+                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for f in files:
+                        if f.is_file():
+                            zf.write(f, arcname=f.name)
+                keep = self._backup_keep()
+                for old in self._backup_files()[keep:]:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+                info = self._backup_info()
+                out = {"ok": True, "filename": name, **info}
+                try:
+                    out["bytes"] = path.stat().st_size
+                except OSError:
+                    out["bytes"] = 0
+                if with_content:
+                    try:
+                        out["content_b64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+                    except OSError:
+                        out["content_b64"] = ""
+                return out
+            except Exception as e:
+                logger.warning(f"[context_inspector] 写备份失败: {e}")
+                return {"ok": False, "error": str(e)}
+            finally:
+                self._backup_busy = False
+
+    def _maybe_auto_backup(self) -> None:
+        """每天第一次写流水/记录时自动备份一次（同一天只备份一份）。"""
+        try:
+            if not self._auto_backup():
+                return
+            today = time.strftime("%Y%m%d")
+            files = self._backup_files()
+            if files and files[0].name.startswith(f"backup-{today}-"):
+                return
+            self._write_backup(False)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 自动备份失败: {e}")
 
     @staticmethod
     def _entry_date(line: str) -> str | None:
@@ -775,14 +1255,26 @@ class ContextInspectorPlugin(Star):
 
     def _write_history(self, lines: list[str]) -> None:
         """整文件重写流水：先写临时文件再替换，中途断电不会留下半截文件。"""
-        self._history_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._history_file.with_name(self._history_file.name + ".tmp")
-        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-        os.replace(tmp, self._history_file)
-        self._history_count = len(lines)
-        self._history_cache = None
+        with self._history_lock:
+            self._history_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._history_file.with_name(self._history_file.name + ".tmp")
+            tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            os.replace(tmp, self._history_file)
+            self._history_count = len(lines)
+            self._history_cache = None
+            self._history_first_date = None
 
     def _history_objs(self) -> tuple[list[dict], str]:
+        """解析流水（加锁入口）：读盘 + JSON 解析是重活，可能被线程池里的多个调用同时进来。
+
+        返回列表的浅拷贝：缓存里的 list 会被后续追加（_cache_append_line）原地修改，
+        调用方在锁外遍历时若拿到的是同一个 list，可能撞上「list changed size during iteration」。
+        """
+        with self._history_lock:
+            objs, err = self._history_objs_unlocked()
+            return list(objs), err
+
+    def _history_objs_unlocked(self) -> tuple[list[dict], str]:
         """读流水并解析成 dict 列表；文件没变就复用缓存，只是往后追加就只解析新增那段。
 
         返回（记录列表, 错误信息）：读失败时列表为空且错误信息非空，
@@ -828,6 +1320,12 @@ class ContextInspectorPlugin(Star):
                     fresh.append(obj)
             self._attach_tools_refs(fresh)
             objs.extend(fresh)
+            by_date = cached.get("by_date")
+            if isinstance(by_date, dict):
+                for obj in fresh:
+                    by_date.setdefault(str(obj.get("updated_at") or "")[:10], []).append(obj)
+            else:
+                cached["by_date"] = _index_by_date(objs)
             cached["key"] = key
             cached["size"] = stat.st_size
             return objs, cached.get("error") or ""
@@ -839,6 +1337,7 @@ class ContextInspectorPlugin(Star):
             return [], str(e)
 
         objs: list[dict] = []
+        by_date: dict[str, list[dict]] = {}
         for ln in text.splitlines():
             if not ln.strip():
                 continue
@@ -848,11 +1347,46 @@ class ContextInspectorPlugin(Star):
                 continue
             if isinstance(obj, dict):
                 objs.append(obj)
+                by_date.setdefault(str(obj.get("updated_at") or "")[:10], []).append(obj)
         self._attach_tools_refs(objs)
         # 文件太大就不缓存：解析结果常驻内存不划算，宁可每次重读
         if stat.st_size <= HISTORY_CACHE_MAX_BYTES:
-            self._history_cache = {"key": key, "size": stat.st_size, "objs": objs, "error": ""}
+            self._history_cache = {
+                "key": key,
+                "size": stat.st_size,
+                "objs": objs,
+                "by_date": by_date,
+                "error": "",
+            }
         return objs, ""
+
+    def _history_rows_window(self, date_from: str = "", date_to: str = "") -> tuple[list[dict], str]:
+        """按天索引取流水切片（date_from / date_to 为空表示该侧不限）。
+
+        走索引时只遍历窗口内的那几天；文件大到不进缓存时退回全量筛选，结果一致。
+        """
+        with self._history_lock:
+            objs, err = self._history_objs_unlocked()
+            by_date = (self._history_cache or {}).get("by_date")
+            if not isinstance(by_date, dict):
+                return [
+                    obj
+                    for obj in objs
+                    if (not date_from or str(obj.get("updated_at") or "")[:10] >= date_from)
+                    and (not date_to or str(obj.get("updated_at") or "")[:10] <= date_to)
+                ], err
+            out: list[dict] = []
+            for date, rows in by_date.items():
+                if date_from and date < date_from:
+                    continue
+                if date_to and date > date_to:
+                    continue
+                out.extend(rows)
+            return out, err
+
+    def _history_rows_since(self, since_date: str) -> tuple[list[dict], str]:
+        """只要 since_date（含）之后的流水。"""
+        return self._history_rows_window(since_date, "")
 
     # ---------- 工具定义按 hash 存一份（流水瘦身） ----------
 
@@ -881,16 +1415,25 @@ class ContextInspectorPlugin(Star):
             logger.warning(f"[context_inspector] 保存工具定义表失败: {e}")
 
     def _tools_ref_put(self, tools: list) -> str:
-        """把一套工具定义登记进字典表，返回 hash；已存在就复用。"""
+        """把一套工具定义登记进字典表，返回 hash；已存在就复用（并把它挪到「最近用过」的位置）。
+
+        淘汰按「最久没被登记」而不是「最早写入」：还在用的工具集不会被别的新工具集挤掉，
+        否则老流水引用的 hash 一旦被删，那些记录里的工具名就永久消失了。
+        """
         try:
             payload = json.dumps(tools, ensure_ascii=False, sort_keys=True)
         except Exception:
             payload = str(tools)
         ref = hashlib.sha1(payload.encode("utf-8", "ignore")).hexdigest()[:12]
         refs = self._load_tools_refs()
-        if refs.get(ref) is None:
+        if refs.get(ref) is not None:
+            # 命中已有条目：挪到末尾（dict 保持插入顺序，pop 最前面的就是最久没用的）。
+            # 挪完必须落盘，否则重启后淘汰顺序还是旧的，还在用的工具集会被挤掉。
+            if next(reversed(refs)) != ref:
+                refs[ref] = refs.pop(ref)
+                self._save_tools_refs()
+        else:
             refs[ref] = tools
-            # 控制字典表体积：只留最近登记的那几套
             while len(refs) > TOOLS_REF_MAX:
                 refs.pop(next(iter(refs)))
             self._save_tools_refs()
@@ -913,6 +1456,10 @@ class ContextInspectorPlugin(Star):
             tools = refs.get(ref)
             if isinstance(tools, list):
                 obj["tools"] = tools
+            else:
+                # 字典表里已经没有这套定义了（被淘汰 / 文件被清过）：明确标记，
+                # 界面显示「工具定义已失效」，比默默少一截 token 更容易发现
+                obj["tools_lost"] = True
 
     def _load(self) -> None:
         # 顺序敏感：先恢复累计统计，再读记录做超限淘汰，
@@ -925,6 +1472,20 @@ class ContextInspectorPlugin(Star):
                     self._saved_at = str(meta.get("saved_at", "") or "")
         except Exception as e:
             logger.warning(f"[context_inspector] 读取元数据失败: {e}")
+        # 长期账本要在流水被裁掉之前读入并补齐：升级或调小保留天数时，
+        # 超出保留期的旧流水若先被裁掉，就永远进不了账本了
+        try:
+            if self._daily_file.is_file():
+                data = json.loads(self._daily_file.read_text(encoding="utf-8"))
+                days = data.get("days") if isinstance(data, dict) else None
+                if isinstance(days, dict):
+                    for date, row in days.items():
+                        key = str(date or "")
+                        if len(key) == 10 and key[4] == "-" and key[7] == "-":
+                            self._daily_ledger[key] = _sanitize_daily_row(row)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 读取长期账本失败: {e}")
+        self._daily_backfill()
         try:
             if self._history_file.is_file():
                 lines = [ln for ln in self._history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -936,6 +1497,7 @@ class ContextInspectorPlugin(Star):
                 self._write_history(kept)
             else:
                 self._history_count = len(kept)
+                self._history_first_date = None
         except Exception as e:
             logger.warning(f"[context_inspector] 读取流水失败: {e}")
         try:
@@ -951,6 +1513,91 @@ class ContextInspectorPlugin(Star):
                 self._dropped_total += 1
         except Exception as e:
             logger.warning(f"[context_inspector] 读取记录失败: {e}")
+        try:
+            if self._prices_file.is_file():
+                self._prices = _sanitize_prices(json.loads(self._prices_file.read_text(encoding="utf-8")))
+        except Exception as e:
+            logger.warning(f"[context_inspector] 读取单价设置失败: {e}")
+
+    def _daily_backfill(self) -> None:
+        """用流水把长期账本补齐：升级前的历史流水、或漏记的日子，汇总进 daily.json。
+
+        流水保留期内的日子以流水为准（流水是超集），流水过期后账本独立累计、永久保留；
+        取两者较大值合并，重跑或崩溃重放都不会重复累加。
+        """
+        try:
+            if not self._history_file.is_file():
+                return
+            objs, _err = self._history_objs()
+            agg: dict[str, dict] = {}
+            for obj in objs:
+                if not isinstance(obj, dict):
+                    continue
+                ts = str(obj.get("updated_at") or "")
+                date = ts[:10] if len(ts) >= 10 and ts[4] == "-" and ts[7] == "-" else ""
+                if len(date) != 10:
+                    continue
+                actual = obj.get("actual") or {}
+                prompt = _pick(actual, "prompt_tokens")
+                if prompt is None:
+                    prompt = _pick(obj.get("estimate") or {}, "total") or 0
+                prompt = max(0, int(prompt or 0))
+                completion = max(0, int(_pick(actual, "completion_tokens") or 0))
+                cache = obj.get("cache") or {}
+                cached = _pick(cache, "cached_tokens")
+                uncached = _pick(cache, "uncached_tokens")
+                row = agg.setdefault(
+                    date,
+                    {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "cached_tokens": 0,
+                        "uncached_tokens": 0,
+                        "runs": 0,
+                        "cache_runs": 0,
+                        "models": {},
+                    },
+                )
+                row["prompt_tokens"] += prompt
+                row["completion_tokens"] += completion
+                row["cached_tokens"] += int(cached or 0)
+                row["uncached_tokens"] += int(uncached or 0)
+                row["runs"] += 1
+                if cached is not None or uncached is not None:
+                    row["cache_runs"] += 1
+                model = str(obj.get("model") or "").strip() or "没记到模型名"
+                mrow = row["models"].setdefault(
+                    model, {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "runs": 0}
+                )
+                mrow["prompt_tokens"] += prompt
+                mrow["completion_tokens"] += completion
+                mrow["cached_tokens"] += int(cached or 0)
+                mrow["runs"] += 1
+            changed = False
+            for date, hist in agg.items():
+                cur = self._daily_ledger.get(date)
+                if cur is None:
+                    self._daily_ledger[date] = hist
+                    changed = True
+                    continue
+                for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "uncached_tokens", "runs", "cache_runs"):
+                    if hist[key] > int(cur.get(key) or 0):
+                        cur[key] = hist[key]
+                        changed = True
+                for model, hrow in hist["models"].items():
+                    crow = cur["models"].get(model)
+                    if crow is None:
+                        cur["models"][model] = hrow
+                        changed = True
+                        continue
+                    for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "runs"):
+                        if hrow[key] > int(crow.get(key) or 0):
+                            crow[key] = hrow[key]
+                            changed = True
+            if changed:
+                self._schedule_daily_save()
+        except Exception as e:
+            logger.warning(f"[context_inspector] 用流水补齐长期账本失败: {e}")
 
     def _save(self) -> None:
         if self._save_timer is not None:
@@ -959,21 +1606,23 @@ class ContextInspectorPlugin(Star):
             except Exception:
                 pass
             self._save_timer = None
-        try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            rows = list(self._records.values())[: self._max_records()]
-            tmp_file = self._file.with_name(self._file.name + ".tmp")
-            tmp_file.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp_file, self._file)
+        with self._save_lock:
+            try:
+                self._file.parent.mkdir(parents=True, exist_ok=True)
+                rows = list(self._records.values())[: self._max_records()]
+                tmp_file = self._file.with_name(self._file.name + ".tmp")
+                tmp_file.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+                os.replace(tmp_file, self._file)
 
-            self._saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
-            meta = {"dropped_total": self._dropped_total, "saved_at": self._saved_at}
-            tmp_meta = self._meta_file.with_name(self._meta_file.name + ".tmp")
-            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_meta, self._meta_file)
-            self._dirty = False
-        except Exception as e:
-            logger.warning(f"[context_inspector] 保存记录失败: {e}")
+                self._saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                meta = {"dropped_total": self._dropped_total, "saved_at": self._saved_at}
+                tmp_meta = self._meta_file.with_name(self._meta_file.name + ".tmp")
+                tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_meta, self._meta_file)
+                self._dirty = False
+            except Exception as e:
+                logger.warning(f"[context_inspector] 保存记录失败: {e}")
+        self._maybe_auto_backup()
 
     def _schedule_save(self, delay: float = SAVE_DEBOUNCE_SEC) -> None:
         """防抖异步落盘：合并高频并发请求，减少事件循环磁盘 I/O 阻塞。"""
@@ -990,6 +1639,112 @@ class ContextInspectorPlugin(Star):
                 pass
         self._save_timer = loop.call_later(delay, self._save)
 
+    def _save_daily(self) -> None:
+        """长期按天账本原子落盘（daily.json）。"""
+        if self._daily_timer is not None:
+            try:
+                self._daily_timer.cancel()
+            except Exception:
+                pass
+            self._daily_timer = None
+        with self._daily_lock:
+            try:
+                self._daily_file.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "version": DAILY_LEDGER_VERSION,
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "days": self._daily_ledger,
+                }
+                tmp_file = self._daily_file.with_name(self._daily_file.name + ".tmp")
+                tmp_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_file, self._daily_file)
+                self._daily_dirty = False
+            except Exception as e:
+                logger.warning(f"[context_inspector] 保存长期账本失败: {e}")
+
+    def _schedule_daily_save(self, delay: float = SAVE_DEBOUNCE_SEC) -> None:
+        """长期账本防抖落盘：跑得再快也不会每轮都写文件。"""
+        self._daily_dirty = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._save_daily()
+            return
+        if self._daily_timer is not None:
+            try:
+                self._daily_timer.cancel()
+            except Exception:
+                pass
+        self._daily_timer = loop.call_later(delay, self._save_daily)
+
+    def _save_prices(self) -> None:
+        """单价设置原子落盘（prices.json，服务端保存，所有浏览器共用）。"""
+        try:
+            self._prices_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": PRICES_VERSION,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "default": self._prices.get("default", {}),
+                "models": self._prices.get("models", {}),
+            }
+            tmp_file = self._prices_file.with_name(self._prices_file.name + ".tmp")
+            tmp_file.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp_file, self._prices_file)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 保存单价设置失败: {e}")
+
+    def _ledger_bump(self, record: dict) -> None:
+        """把一次完成的运行累加进长期按天账本（永久保留，不随流水过期而丢）。"""
+        try:
+            with self._daily_lock:
+                ts = str(record.get("updated_at") or "")
+                date = ts[:10] if len(ts) >= 10 and ts[4] == "-" and ts[7] == "-" else time.strftime("%Y-%m-%d")
+                actual = record.get("actual") or {}
+                prompt = _pick(actual, "prompt_tokens")
+                if prompt is None:
+                    prompt = _pick(record.get("estimate") or {}, "total") or 0
+                prompt = max(0, int(prompt or 0))
+                completion = max(0, int(_pick(actual, "completion_tokens") or 0))
+                cache = record.get("cache") or {}
+                cached = _pick(cache, "cached_tokens")
+                uncached = _pick(cache, "uncached_tokens")
+                has_cache = cached is not None or uncached is not None
+                row = self._daily_ledger.setdefault(
+                    date,
+                    {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "cached_tokens": 0,
+                        "uncached_tokens": 0,
+                        "runs": 0,
+                        "cache_runs": 0,
+                        "models": {},
+                    },
+                )
+                row["prompt_tokens"] += prompt
+                row["completion_tokens"] += completion
+                row["cached_tokens"] += int(cached or 0)
+                row["uncached_tokens"] += int(uncached or 0)
+                row["runs"] += 1
+                if has_cache:
+                    row["cache_runs"] += 1
+                model = str(record.get("model") or "").strip() or "没记到模型名"
+                mrow = row["models"].setdefault(
+                    model, {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "runs": 0}
+                )
+                mrow["prompt_tokens"] += prompt
+                mrow["completion_tokens"] += completion
+                mrow["cached_tokens"] += int(cached or 0)
+                mrow["runs"] += 1
+                self._schedule_daily_save()
+        except Exception as e:
+            logger.warning(f"[context_inspector] 更新长期账本失败: {e}")
+
+    def _daily_snapshot(self) -> dict:
+        """长期账本的浅拷贝快照（持锁）：后台线程遍历时不会和事件循环的写入撞上。"""
+        with self._daily_lock:
+            return dict(self._daily_ledger)
+
     async def terminate(self) -> None:
         """插件重载、卸载或 AstrBot 关闭时强制刷盘，确保最后几秒记录零丢失。"""
         if self._save_timer is not None:
@@ -1000,6 +1755,14 @@ class ContextInspectorPlugin(Star):
             self._save_timer = None
         if self._dirty:
             self._save()
+        if self._daily_timer is not None:
+            try:
+                self._daily_timer.cancel()
+            except Exception:
+                pass
+            self._daily_timer = None
+        if self._daily_dirty:
+            self._save_daily()
 
     def _history_append(self, record: dict) -> None:
         """每次模型运行完成后追加一条流水（JSONL 追加写，不重写整文件）。
@@ -1008,48 +1771,70 @@ class ContextInspectorPlugin(Star):
         不再每轮把三十多个工具的完整定义重复写进流水（单条 2.9KB 里约 2.4KB 是它们）。
         """
         keep_days = self._history_keep_days()
+        # 长期按天账本独立于流水：即使流水保留 0 天或过期删除，按天汇总也一直累计
+        self._ledger_bump(record)
         if keep_days <= 0:
             return
         try:
-            self._history_file.parent.mkdir(parents=True, exist_ok=True)
-            row = dict(record)
-            tools = row.get("tools")
-            if isinstance(tools, list) and tools:
-                row["tools_ref"] = self._tools_ref_put(tools)
-                row["tool_count"] = len(tools)
-                row.pop("tools", None)
-            line = json.dumps(row, ensure_ascii=False)
-            with self._history_file.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
-            self._history_count += 1
-            self._cache_append_line(line)
-            # 轻量检查：只有最早一条过期/超限时才全量重写
-            need_trim = self._history_count > HISTORY_HARD_CAP
-            if not need_trim:
-                try:
+            with self._history_lock:
+                self._history_file.parent.mkdir(parents=True, exist_ok=True)
+                row = dict(record)
+                tools = row.get("tools")
+                if isinstance(tools, list) and tools:
+                    row["tools_ref"] = self._tools_ref_put(tools)
+                    row["tool_count"] = len(tools)
+                    row.pop("tools", None)
+                line = json.dumps(row, ensure_ascii=False)
+                with self._history_file.open("a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                self._history_count += 1
+                self._cache_append_line(line)
+                # 轻量检查：只有最早一条过期/超限时才全量重写
+                need_trim = self._history_count > HISTORY_HARD_CAP
+                if not need_trim:
                     cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - (keep_days - 1) * 86400))
-                    with self._history_file.open("r", encoding="utf-8") as f:
-                        # 开头几行可能是坏行：往后读到第一条能解析的为止；遇到坏行就整文件收拾一次
-                        for _ in range(20):
-                            first = f.readline()
-                            if not first:
-                                break
-                            if not first.strip():
-                                continue
-                            d = self._entry_date(first)
-                            if d is None:
-                                if not self._parses(first):
-                                    need_trim = True
-                                continue
-                            need_trim = need_trim or d < cutoff
-                            break
-                except OSError:
-                    need_trim = True
-            if need_trim:
-                lines = [ln for ln in self._history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                self._write_history(self._trim_lines(lines, keep_days))
+                    first_date = self._cached_first_date()
+                    if first_date is None:
+                        need_trim = True
+                    elif first_date and first_date < cutoff:
+                        need_trim = True
+                if need_trim:
+                    lines = [ln for ln in self._history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self._write_history(self._trim_lines(lines, keep_days))
         except Exception as e:
             logger.warning(f"[context_inspector] 写入流水失败: {e}")
+        self._maybe_auto_backup()
+        self._schedule_budget_push()
+
+    def _cached_first_date(self) -> str | None:
+        """流水文件第一条可解析记录的日期（带缓存，避免每次追加都读文件首行）。
+
+        返回 "" 表示文件为空或前 20 行都没有日期；返回 None 表示需要整文件检查/重写
+        （文件不存在、读失败、或首部有坏行）。
+        """
+        if self._history_first_date is not None:
+            return self._history_first_date
+        try:
+            with self._history_file.open("r", encoding="utf-8") as f:
+                for _ in range(20):
+                    first = f.readline()
+                    if not first:
+                        self._history_first_date = ""
+                        break
+                    if not first.strip():
+                        continue
+                    d = self._entry_date(first)
+                    if d is None:
+                        if not self._parses(first):
+                            return None
+                        continue
+                    self._history_first_date = d
+                    break
+                else:
+                    self._history_first_date = ""
+        except OSError:
+            return None
+        return self._history_first_date
 
     def _cache_append_line(self, line: str) -> None:
         """把刚追加的一行同步进解析缓存：下次读流水不用整文件重解析。"""
@@ -1075,10 +1860,25 @@ class ContextInspectorPlugin(Star):
             return
         objs.append(obj)
         self._attach_tools_refs([obj])
+        by_date = cache.get("by_date")
+        if isinstance(by_date, dict):
+            by_date.setdefault(str(obj.get("updated_at") or "")[:10], []).append(obj)
         cache["key"] = (st.st_mtime_ns, st.st_size)
         cache["size"] = st.st_size
 
     # ---------- Web API（插件页通过 bridge 调用） ----------
+
+    async def _run_blocking(self, func, *args):
+        """把读盘 / 全量聚合这类同步重活挪到线程池。
+
+        这些操作动辄 50~150ms（流水越长约久），直接在协程里跑会占住 AstrBot 的
+        事件循环——面板一刷新，机器人回复就得排队。挪出去后事件循环立刻空出来。
+        """
+        to_thread = getattr(asyncio, "to_thread", None)
+        if to_thread is not None:
+            return await to_thread(func, *args)
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, functools.partial(func, *args))
 
     def _register_web_apis(self) -> None:
         routes = (
@@ -1091,6 +1891,9 @@ class ContextInspectorPlugin(Star):
             ("session", self.api_session, ["GET"], "读取单个会话详情（最近请求快照 + 运行流水）"),
             ("export", self.api_export, ["GET"], "把选中那天的运行流水导出成表格（CSV）"),
             ("settings", self.api_settings, ["POST"], "保存流水保留天数"),
+            ("prices", self.api_prices, ["GET"], "读取单价设置（默认单价 + 按模型单价）"),
+            ("prices_save", self.api_prices_save, ["POST"], "保存单价设置"),
+            ("backup", self.api_backup, ["POST"], "立即备份核心数据文件并返回 zip"),
             ("clear", self.api_clear, ["POST"], "清空记录"),
         )
         for endpoint, handler, methods, description in routes:
@@ -1114,7 +1917,7 @@ class ContextInspectorPlugin(Star):
         legacy = sum(1 for r in self._records.values() if "ctx_load" not in r)
         count = len(self._records)
         avg = (sum(sizes) // count) if count else 0
-        objs, history_error = self._history_objs()
+        objs, history_error = await self._run_blocking(self._history_objs)
         try:
             history_bytes = self._history_file.stat().st_size if self._history_file.is_file() else 0
         except OSError:
@@ -1136,78 +1939,163 @@ class ContextInspectorPlugin(Star):
                 "history_keep_days": self._history_keep_days(),
                 "history_bytes": history_bytes,
                 "history_error": history_error,
+                "daily_days": len(self._daily_ledger),
+                "daily_since": min(self._daily_ledger) if self._daily_ledger else "",
+                "daily_bytes": self._daily_file.stat().st_size if self._daily_file.is_file() else 0,
                 "write_mode": "debounced_atomic",
                 "dirty_pending": self._dirty,
+                "budget_daily": self._budget_cfg()[0],
+                "budget_monthly": self._budget_cfg()[1],
+                "auto_backup": self._auto_backup(),
+                "backup_keep": self._backup_keep(),
+                "backup": self._backup_info(),
+                "budget": await self._budget_status(self._prices),
             },
         }
 
     async def api_history(self) -> dict:
-        """按天分组返回流水：days 为日期与分类统计，entries 为选中那天的条目（最新在前）。
+        """按天分组返回流水：days 为日期与分类统计，entries 为选中那天（或区间）的条目（最新在前）。
 
-        支持 chat_type 查询参数（group / private / unknown），服务端过滤后再取前 200 条。
+        支持的查询参数：
+        - date：只看某一天（YYYY-MM-DD，默认最近一天）
+        - date_from / date_to：看一个日期区间（含两端）；给了任一即进入区间模式
+        - chat_type：会话类型（all / group / private / unknown）
+        - model：只看某个模型
+        - keyword：关键词，匹配会话名、用户、模型、工具名、会话 ID（不区分大小写）
+        - umo：只返回某个会话的明细（entries）；sessions 始终是当前筛选下的全部会话摘要
         """
-        objs, history_error = self._history_objs()
+        objs, history_error = await self._run_blocking(self._history_objs)
 
-        # 每条只解析一次（_history_objs 已缓存）：日期 + 会话分类（群聊/私聊/未知）
+        chat_type = str(_query_get("chat_type") or "all")
+        if chat_type not in ("all", "group", "private", "unknown"):
+            chat_type = "all"
+        model = str(_query_get("model") or "").strip()
+        keyword = str(_query_get("keyword") or "").strip()
+        only_umo = str(_query_get("umo") or "").strip()
+
+        date_from = _valid_date(_query_get("date_from"))
+        date_to = _valid_date(_query_get("date_to"))
+        if date_from and date_to and date_from > date_to:
+            date_from, date_to = date_to, date_from
+        range_mode = bool(date_from or date_to)
+
+        # 一次遍历完成三件事：按天分组、模型候选计数、按模型/关键词筛选后的按天分组
         by_date: dict[str, list[dict]] = {}
+        model_counts: dict[str, int] = {}
+        by_date_filtered: dict[str, list[dict]] = {}
         for obj in objs:
-            d = str(obj.get("updated_at", "") or "")
-            d = (d[:10] if len(d) >= 10 and d[4] == "-" else None) or "未知日期"
+            d = _obj_date(obj)
             by_date.setdefault(d, []).append(obj)
+            m = str(obj.get("model") or "")
+            if m:
+                model_counts[m] = model_counts.get(m, 0) + 1
+            if _history_match(obj, "all", model, keyword):
+                by_date_filtered.setdefault(d, []).append(obj)
 
         # 真实日期从新到旧排；「未知日期」放最后——否则它会顶掉默认选中的最近一天
         ordered = sorted(by_date.items(), reverse=True)
         ordered.sort(key=lambda kv: kv[0] == "未知日期")
 
+        # 模型筛选下拉的候选：按条数从多到少
+        models = [m for m, _ in sorted(model_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
         days = []
-        for d, rows in ordered:
+        for d, _rows in ordered:
+            rows_f = by_date_filtered.get(d, [])
             counts = {"group": 0, "private": 0, "unknown": 0}
-            for obj in rows:
+            for obj in rows_f:
                 ct = _infer_chat_type(obj)
                 counts[ct] = counts.get(ct, 0) + 1
             days.append(
                 {
                     "date": d,
-                    "count": len(rows),
+                    "count": len(rows_f),
                     "group_count": counts["group"],
                     "private_count": counts["private"],
                     "unknown_count": counts["unknown"],
                 }
             )
 
-        wanted = _query_get("date")
-        if not wanted or wanted not in by_date:
+        raw_wanted = str(_query_get("date") or "").strip()
+        # 「未知日期」也是一天（没有时间戳的流水）：允许按它筛选，否则筛选只剩未知日期时
+        # 前端自动跳日期会来回跳（选中被回退成最近一天 → 又跳回未知日期）。
+        wanted = "未知日期" if raw_wanted == "未知日期" else _valid_date(raw_wanted)
+        if range_mode:
+            wanted = ""
+        elif wanted == "未知日期":
+            if "未知日期" not in by_date:
+                wanted = days[0]["date"] if days else None
+        elif not wanted or wanted not in by_date:
             wanted = days[0]["date"] if days else None
-
-        chat_type = str(_query_get("chat_type") or "all")
-        if chat_type not in ("all", "group", "private", "unknown"):
-            chat_type = "all"
 
         entries = []
         session_counts: dict[str, int] = {}
         selected_counts = {"count": 0, "group_count": 0, "private_count": 0, "unknown_count": 0}
         truncated = False
-        if wanted:
-            for day in days:
-                if day["date"] == wanted:
-                    selected_counts = {
-                        "count": day["count"],
-                        "group_count": day["group_count"],
-                        "private_count": day["private_count"],
-                        "unknown_count": day["unknown_count"],
-                    }
-                    break
-            rows = by_date[wanted]
+        matched_total = 0
+        sessions: list[dict] = []
+        session_umo = ""
+
+        rows: list[dict] = []
+        if range_mode:
+            for d, lst in by_date_filtered.items():
+                if _date_in_range(d, date_from, date_to):
+                    rows.extend(lst)
+        elif wanted:
+            rows = list(by_date_filtered.get(wanted, []))
+
+        if range_mode or wanted:
+            view_rows = rows
+            view_ct: dict[int, str] = {}
+            for obj in view_rows:
+                ct = _infer_chat_type(obj)
+                view_ct[id(obj)] = ct
+                selected_counts["count"] += 1
+                selected_counts[f"{ct}_count"] += 1
             if chat_type != "all":
-                rows = [obj for obj in rows if _infer_chat_type(obj) == chat_type]
-            # 每个会话这一天的真实条数：先按全量统计，再截断返回的明细。
-            # 否则左栏条数会被 200 条上限截断，和右栏「该会话 N 次运行」对不上。
+                rows = [obj for obj in view_rows if view_ct[id(obj)] == chat_type]
+            matched_total = len(rows)
+            # 每个会话的真实条数 + 左栏会话摘要：都按全量统计，不随后面 200 条明细截断。
+            # 左栏会话列表由 sessions 生成，区间里只出现在较早部分的会话也不会消失。
+            agg: dict[str, dict] = {}
             for obj in rows:
-                umo = str(obj.get("umo") or "")
-                if umo:
-                    session_counts[umo] = session_counts.get(umo, 0) + 1
-            truncated = len(rows) > HISTORY_VIEW_LIMIT
-            for obj in rows[-HISTORY_VIEW_LIMIT:][::-1]:
+                umo = _session_key(obj)
+                ct = view_ct.get(id(obj)) or _infer_chat_type(obj)
+                session_counts[umo] = session_counts.get(umo, 0) + 1
+                ts = str(obj.get("updated_at") or "")
+                s = agg.get(umo)
+                if s is None:
+                    s = {
+                        "umo": umo,
+                        "label": str(obj.get("session_label") or obj.get("display") or umo),
+                        "chat_type": ct,
+                        "platform": str(obj.get("platform") or ""),
+                        "count": 0,
+                        "last_at": ts,
+                        "users": [],
+                    }
+                    agg[umo] = s
+                s["count"] += 1
+                if ts >= str(s["last_at"] or ""):
+                    s["last_at"] = ts
+                    s["label"] = str(obj.get("session_label") or obj.get("display") or umo)
+                    s["platform"] = str(obj.get("platform") or s["platform"])
+                    s["chat_type"] = ct
+                sender = str(obj.get("sender_name") or obj.get("display") or obj.get("sender_id") or "")
+                if sender and sender not in s["users"]:
+                    s["users"].append(sender)
+            sessions = sorted(agg.values(), key=lambda x: str(x.get("last_at") or ""), reverse=True)
+
+            # 明细只返回当前选中会话的（默认最近活跃的那个）：左栏可以列出全部会话，
+            # 右栏点谁就按 umo 拉谁的明细，不会被别的会话挤掉 200 条上限。
+            if only_umo and only_umo in agg:
+                session_umo = only_umo
+            elif sessions:
+                session_umo = sessions[0]["umo"]
+            sess_rows = [obj for obj in rows if _session_key(obj) == session_umo] if session_umo else []
+            sess_rows.sort(key=lambda o: str(o.get("updated_at") or ""))
+            truncated = len(sess_rows) > HISTORY_VIEW_LIMIT
+            for obj in sess_rows[-HISTORY_VIEW_LIMIT:][::-1]:
                 entries.append(_normalize_record(obj))
 
         entry_sizes = [len(json.dumps(e, ensure_ascii=False).encode("utf-8")) for e in entries]
@@ -1223,8 +2111,15 @@ class ContextInspectorPlugin(Star):
                 "selected": wanted,
                 "selected_counts": selected_counts,
                 "chat_type": chat_type,
+                "model": model,
+                "keyword": keyword,
+                "range": {"from": date_from, "to": date_to} if range_mode else None,
+                "models": models,
                 "entries": entries,
+                "sessions": sessions,
+                "session_umo": session_umo,
                 "session_counts": session_counts,
+                "matched_total": matched_total,
                 "truncated": truncated,
                 "view_limit": HISTORY_VIEW_LIMIT,
                 "total": len(objs),
@@ -1241,8 +2136,10 @@ class ContextInspectorPlugin(Star):
         支持的查询参数：
         - umo：只聚合某个会话的流水（供会话走势图 / 会话活跃时段用）
         - date：只聚合某一天（YYYY-MM-DD），供「运行流水」页跟随当前选中的日期
+        - date_from / date_to：只聚合某个日期区间（含两端，倒序自动交换），供区间模式的汇总与活跃时段
         - sort：tokens（默认）或 cost —— cost 时会话/用户/模型榜按费用从高到低排
-        - price_in / price_cache / price_out：单价（元 / 百万 token），供 cost 排序用
+        - price_in / price_cache / price_out：旧版查询参数，仅服务端还没存单价时兜底；
+          正常以服务端 prices.json 为准（所有浏览器共用）
         口径：优先用模型返回的实际用量（actual），模型没返回时用估算值兜底；
         estimated_runs 是走了估算兜底的运行条数，供界面标注口径。
 
@@ -1252,28 +2149,35 @@ class ContextInspectorPlugin(Star):
         only_date = str(_query_get("date") or "")
         if len(only_date) != 10 or only_date[4] != "-":
             only_date = ""
-        try:
-            prices = tuple(
-                max(0.0, float(_query_get(p) or 0)) for p in ("price_in", "price_cache", "price_out")
-            )
-        except (TypeError, ValueError):
-            prices = (0.0, 0.0, 0.0)
+        date_from = _valid_date(_query_get("date_from"))
+        date_to = _valid_date(_query_get("date_to"))
+        if date_from and date_to and date_from > date_to:
+            date_from, date_to = date_to, date_from
+        range_mode = bool(date_from or date_to)
+        if range_mode:
+            only_date = ""
+        # 单价以服务端 prices.json 为准（所有浏览器共用）；服务端还没填时兼容老前端用查询参数兜底
+        prices = self._prices
+        if not _has_prices(prices):
+            try:
+                legacy = tuple(
+                    max(0.0, float(_query_get(p) or 0)) for p in ("price_in", "price_cache", "price_out")
+                )
+            except (TypeError, ValueError):
+                legacy = (0.0, 0.0, 0.0)
+            if any(legacy):
+                prices = _sanitize_prices({"in": legacy[0], "cache": legacy[1], "out": legacy[2]})
         sort_by = "cost" if str(_query_get("sort") or "").strip() == "cost" else "tokens"
         # 单价全 0 时按费用排序每行都是 0，等于没排；退回 token 口径，别假装排过
-        if sort_by == "cost" and not any(prices):
+        if sort_by == "cost" and not _has_prices(prices):
             sort_by = "tokens"
 
-        base = self._usage_base(only_umo, only_date)
+        base = await self._run_blocking(self._usage_base, only_umo, only_date, date_from, date_to)
 
         def _rank(bucket: dict, key_name: str, limit: int) -> tuple[list[dict], int]:
             rows = [{key_name: key, **val} for key, val in bucket.items()]
             if sort_by == "cost":
-                rows.sort(
-                    key=lambda r: _row_cost(
-                        r["prompt_tokens"], r["cached_tokens"], r["completion_tokens"], prices
-                    ),
-                    reverse=True,
-                )
+                rows.sort(key=lambda r: _cost_of_row(r, prices), reverse=True)
             else:
                 rows.sort(key=lambda r: r["prompt_tokens"] + r["completion_tokens"], reverse=True)
             # 返回前 limit 条，同时给出总数：界面据此提示「还有多少没显示」
@@ -1306,7 +2210,7 @@ class ContextInspectorPlugin(Star):
 
         # 带筛选时（流水页按日期/会话查）今天没有意义，直接不给
         today_block = None
-        if not only_umo and not only_date:
+        if not only_umo and not only_date and not range_mode:
             t_sessions, t_session_total = _rank(base["by_session_today"], "umo", RANK_LIMIT)
             t_users, t_user_total = _rank(base["by_user_today"], "user_id", RANK_LIMIT)
             t_models, t_model_total = _rank(base["by_model_today"], "model", RANK_LIMIT)
@@ -1348,13 +2252,24 @@ class ContextInspectorPlugin(Star):
                 "unknown_model_runs": base["unknown_model_runs"],
                 "today": today_block,
                 "rank_limit": RANK_LIMIT,
+                "range": {"from": date_from, "to": date_to} if range_mode else None,
                 "totals": base["totals"],
                 "hours": base["hours"],
                 "error": base["error"],
+                "prices": prices,
+                "presets": _price_presets_payload(),
+                "budget": await self._budget_status(prices),
             },
         }
 
-    def _usage_base(self, only_umo: str, only_date: str) -> dict:
+    def _usage_base(self, only_umo: str, only_date: str, date_from: str = "", date_to: str = "") -> dict:
+        """聚合入口（加锁）：缓存字典会被线程池里的并发调用读写，顺序不能乱。"""
+        with self._history_lock:
+            return self._usage_base_unlocked(only_umo, only_date, date_from, date_to)
+
+    def _usage_base_unlocked(
+        self, only_umo: str, only_date: str, date_from: str = "", date_to: str = ""
+    ) -> dict:
         """聚合结果缓存：key 是（流水文件指纹, 会话筛选, 日期筛选, 今天），文件一变自动失效。
 
         「今天」也要进 key：页面开着跨午夜、又恰好没有新流水时，
@@ -1365,27 +2280,28 @@ class ContextInspectorPlugin(Star):
             fkey = (st.st_mtime_ns, st.st_size)
         except OSError:
             fkey = (0, 0)
-        key = (fkey, only_umo, only_date, datetime.now().strftime("%Y-%m-%d"))
+        key = (fkey, only_umo, only_date, date_from, date_to, datetime.now().strftime("%Y-%m-%d"))
         cached = self._usage_cache.get(key)
         if cached is not None:
             self._usage_cache.move_to_end(key)
             return cached
-        base = self._aggregate_history(only_umo, only_date)
+        base = self._aggregate_history(only_umo, only_date, date_from, date_to)
         self._usage_cache[key] = base
         while len(self._usage_cache) > USAGE_CACHE_MAX:
             self._usage_cache.popitem(last=False)
         return base
 
-    def _aggregate_history(self, only_umo: str, only_date: str) -> dict:
+    def _aggregate_history(self, only_umo: str, only_date: str, date_from: str = "", date_to: str = "") -> dict:
         """把流水全量跑一遍，产出各维度聚合桶（贵的部分，配合 _usage_base 做缓存）。"""
-        objs, history_error = self._history_objs()
-        if only_umo or only_date:
-            objs = [
-                obj
-                for obj in objs
-                if (not only_umo or str(obj.get("umo") or "") == only_umo)
-                and (not only_date or str(obj.get("updated_at") or "")[:10] == only_date)
-            ]
+        # 日期条件优先走按天索引：只要某天 / 某段日期时，不必把整份流水筛一遍
+        if only_date:
+            objs, history_error = self._history_rows_window(only_date, only_date)
+        elif date_from or date_to:
+            objs, history_error = self._history_rows_window(date_from, date_to)
+        else:
+            objs, history_error = self._history_objs()
+        if only_umo:
+            objs = [obj for obj in objs if str(obj.get("umo") or "") == only_umo]
 
         by_day: dict[str, dict] = {}
         by_session: dict[str, dict] = {}
@@ -1421,6 +2337,7 @@ class ContextInspectorPlugin(Star):
             cached: int | None,
             uncached: int | None,
             duration: int | None = None,
+            model: str | None = None,
         ) -> None:
             row = bucket.setdefault(
                 key,
@@ -1433,6 +2350,7 @@ class ContextInspectorPlugin(Star):
                     "cache_runs": 0,
                     "duration_sum": 0,
                     "duration_runs": 0,
+                    "models": {},
                 },
             )
             row["prompt_tokens"] += prompt
@@ -1446,6 +2364,15 @@ class ContextInspectorPlugin(Star):
             if duration:
                 row["duration_sum"] += duration
                 row["duration_runs"] += 1
+            # 按模型拆开记一份：同一个会话/用户/日期里混了多个模型时，费用才能各按各的单价算
+            if model:
+                mrow = row["models"].setdefault(
+                    model, {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "runs": 0}
+                )
+                mrow["prompt_tokens"] += prompt
+                mrow["completion_tokens"] += completion
+                mrow["cached_tokens"] += cached or 0
+                mrow["runs"] += 1
 
         def _name_user(row: dict, name: str, ts: str) -> None:
             """同一 sender_id 改过昵称时，只留最近一次的名字。"""
@@ -1474,7 +2401,9 @@ class ContextInspectorPlugin(Star):
 
             ts = str(obj.get("updated_at", "") or "")
             date = (ts[:10] if len(ts) >= 10 and ts[4] == "-" else None) or "未知日期"
-            _bump(by_day, date, prompt, completion, cached, uncached)
+            # 模型名只有新版本记得到；老流水没这个字段，单独归到「没记到模型名」
+            model_key = str(obj.get("model") or "").strip() or "没记到模型名"
+            _bump(by_day, date, prompt, completion, cached, uncached, model=model_key)
             hour = ts[11:13] if len(ts) >= 13 else ""
             if hour.isdigit() and 0 <= int(hour) <= 23:
                 hours[int(hour)] += 1
@@ -1489,6 +2418,7 @@ class ContextInspectorPlugin(Star):
                 cached,
                 uncached,
                 duration,
+                model_key,
             )
             by_session[sess_umo].update(
                 {
@@ -1502,11 +2432,9 @@ class ContextInspectorPlugin(Star):
             user_id = str(obj.get("sender_id") or "").strip()
             user_name = str(obj.get("sender_name") or obj.get("display") or "").strip()
             user_key = user_id or user_name or "未知用户"
-            _bump(by_user, user_key, prompt, completion, cached, uncached, duration)
+            _bump(by_user, user_key, prompt, completion, cached, uncached, duration, model_key)
             _name_user(by_user[user_key], user_name, ts)
 
-            # 模型名只有新版本记得到；老流水没这个字段，单独归到「没记到模型名」
-            model_key = str(obj.get("model") or "").strip() or "没记到模型名"
             _bump(by_model, model_key, prompt, completion, cached, uncached, duration)
 
             called_tools = obj.get("called_tools") or []
@@ -1589,7 +2517,7 @@ class ContextInspectorPlugin(Star):
             totals["tool_rounds_total"] += max(0, t_rounds)
 
             if date == today_str:
-                _bump(by_session_today, sess_umo, prompt, completion, cached, uncached, duration)
+                _bump(by_session_today, sess_umo, prompt, completion, cached, uncached, duration, model_key)
                 by_session_today[sess_umo].update(
                     {
                         "session_label": norm["session_label"],
@@ -1597,7 +2525,7 @@ class ContextInspectorPlugin(Star):
                         "platform": str(obj.get("platform", "") or ""),
                     }
                 )
-                _bump(by_user_today, user_key, prompt, completion, cached, uncached, duration)
+                _bump(by_user_today, user_key, prompt, completion, cached, uncached, duration, model_key)
                 _name_user(by_user_today[user_key], user_name, ts)
                 _bump(by_model_today, model_key, prompt, completion, cached, uncached, duration)
             totals["prompt_tokens"] += prompt
@@ -1637,13 +2565,17 @@ class ContextInspectorPlugin(Star):
         返回（行列表, 错误信息）；没找到主库或查询失败时行列表为空、错误信息非空。
         """
         now = time.time()
-        cached = self._db_rows_cache
-        if (
-            cached is not None
-            and cached.get("since") == since_utc
-            and now - float(cached.get("at") or 0) < DB_ROWS_TTL
-        ):
-            return cached["rows"], cached["error"]
+        # 线程池里的并发调用会同时读写这份缓存，靠同一把锁串起来
+        with self._history_lock:
+            cached = self._db_rows_cache
+            if cached is not None and now - float(cached.get("at") or 0) < DB_ROWS_TTL:
+                cached_since = str(cached.get("since") or "")
+                if cached_since and since_utc >= cached_since:
+                    if since_utc == cached_since:
+                        return cached["rows"], cached["error"]
+                    # 缓存窗口比本次请求更宽（起点更早）：直接过滤即可，不用重新扫主库。
+                    # 走势页（31 天）和暗账页（keep_days 天）轮询时起点不同，以前会互相顶掉缓存。
+                    return [r for r in cached["rows"] if str(r[0] or "") >= since_utc], cached["error"]
 
         rows: list[tuple] = []
         error = ""
@@ -1667,7 +2599,111 @@ class ContextInspectorPlugin(Star):
                 error = f"读取主库失败：{e}"
                 rows = []
 
-        self._db_rows_cache = {"since": since_utc, "at": now, "rows": rows, "error": error}
+        with self._history_lock:
+            self._db_rows_cache = {"since": since_utc, "at": now, "rows": rows, "error": error}
+        return rows, error
+
+    # 主库聚合 SQL：口径与原来的逐行累加完全一致（按本地自然日、来源分类、模型、是否完成、是否早于首条流水分组）
+    _DB_AGG_SQL = (
+        "SELECT COALESCE(date(created_at, 'localtime'),"
+        " CASE WHEN length(created_at) >= 10 THEN substr(created_at, 1, 10) ELSE '' END),"
+        " CASE WHEN COALESCE(TRIM(plugin_id), '') <> '' THEN 'plugin'"
+        " WHEN COALESCE(TRIM(umo), '') = '' THEN 'nosession' ELSE 'chat' END,"
+        " COALESCE(TRIM(plugin_id), ''), COALESCE(provider_model, ''),"
+        " CASE WHEN status = 'completed' THEN 1 ELSE 0 END,"
+        " CASE WHEN ? IS NULL OR julianday(created_at) IS NULL"
+        " OR julianday(created_at) < julianday(?) THEN 1 ELSE 0 END,"
+        " COUNT(*), SUM(COALESCE(token_input_other, 0)), SUM(COALESCE(token_input_cached, 0)),"
+        " SUM(COALESCE(token_output, 0)),"
+        " SUM(CASE WHEN token_input_cached IS NOT NULL THEN 1 ELSE 0 END)"
+        " FROM chat_request_stats WHERE created_at >= ?"
+        " GROUP BY 1, 2, 3, 4, 5, 6"
+    )
+
+    @staticmethod
+    def _db_stat_key(db_path: str) -> tuple:
+        """主库 db 与 -wal 的 (mtime_ns, size)；文件没变就不重查。"""
+        keys = []
+        base = str(db_path)
+        for p in (base, base + "-wal"):
+            try:
+                st = os.stat(p)
+                keys.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                keys.append(None)
+        return tuple(keys)
+
+    @staticmethod
+    def _agg_raw_rows(rows: list[tuple], first_record_dt: datetime | None) -> list[tuple]:
+        """逐行读取的兜底聚合：与 SQL 聚合产出同一种组元组。"""
+        groups: dict[tuple, list] = {}
+        for created_at, model, umo, plugin_id, status, tin_other, tin_cached, tout in rows:
+            date = _utc_to_local_date(created_at)
+            if not date:
+                continue
+            plugin = str(plugin_id or "").strip()
+            session = str(umo or "").strip()
+            kind = "plugin" if plugin else ("nosession" if not session else "chat")
+            completed = 1 if str(status or "") == "completed" else 0
+            row_dt = _utc_to_local_dt(created_at)
+            unrecorded = 1 if (first_record_dt is None or row_dt is None or row_dt < first_record_dt) else 0
+            key = (date, kind, plugin, str(model or ""), completed, unrecorded)
+            g = groups.get(key)
+            if g is None:
+                g = [0, 0, 0, 0, 0]
+                groups[key] = g
+            g[0] += 1
+            g[1] += int(tin_other or 0)
+            g[2] += int(tin_cached or 0)
+            g[3] += int(tout or 0)
+            if tin_cached is not None:
+                g[4] += 1
+        return [
+            (date, kind, plugin, model, completed, unrecorded, g[0], g[1], g[2], g[3], g[4])
+            for (date, kind, plugin, model, completed, unrecorded), g in groups.items()
+        ]
+
+    def _chat_request_agg(self, since_utc: str, first_record_dt: datetime | None) -> tuple[list[tuple], str]:
+        """读主库 chat_request_stats 并做 SQL 聚合（只读）。
+
+        返回聚合组 (date, kind, plugin, model, completed, unrecorded, cnt, other, cached, out, cached_present)。
+        口径与原逐行累加完全一致；SQL 聚合失败时退回逐行读取 + Python 聚合。
+        缓存按主库 db 与 -wal 的 mtime/size 失效：文件没变就不重查。
+        """
+        first_record_utc = (
+            first_record_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+            if first_record_dt is not None
+            else None
+        )
+        db_path = _resolve_db_path()
+        if db_path is None:
+            return [], "找不到 AstrBot 主库 data_v4.db"
+        key = (since_utc, first_record_utc, self._db_stat_key(db_path))
+        with self._history_lock:
+            cached = self._db_agg_cache
+            if cached is not None and cached.get("key") == key:
+                return cached["rows"], cached["error"]
+
+        rows: list[tuple] = []
+        error = ""
+        try:
+            conn = _open_readonly(db_path)
+            try:
+                rows = [
+                    tuple(r)
+                    for r in conn.execute(
+                        self._DB_AGG_SQL, (first_record_utc, first_record_utc, since_utc)
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"[context_inspector] 聚合主库失败，退回逐行读取: {e}")
+            raw, error = self._chat_request_rows(since_utc)
+            rows = self._agg_raw_rows(raw, first_record_dt) if not error else []
+
+        with self._history_lock:
+            self._db_agg_cache = {"key": key, "rows": rows, "error": error}
         return rows, error
 
     async def api_trend(self) -> dict:
@@ -1687,20 +2723,31 @@ class ContextInspectorPlugin(Star):
         if days <= 0:
             days = 30
         days = max(1, min(SHADOW_DAYS_MAX, days))
+        data = await self._trend_compute(days)
+        # 预算按「今天 / 本月」算，数据窗口至少覆盖 31 天（不足时补算一份，不改变返回的 days 窗口）
+        bdata = data if days >= 31 else await self._trend_compute(31)
+        data["budget"] = self._budget_from_days(bdata, self._prices)
+        return {"status": "ok", "data": data}
 
+    async def _trend_compute(self, days: int) -> dict:
+        """按 days 天窗口计算 ledger / hidden 两组按天数据（api_trend 与预算判断共用）。"""
         since_local, since_utc = _local_since_utc(days)
         since_date = since_local.strftime("%Y-%m-%d")
 
         ledger_by_day: dict[str, dict] = {}
-        first_record_dt: datetime | None = None
         estimated_runs = 0
-        history_objs, history_error = self._history_objs()
+        # 最早一条流水的日期直接从文件首行拿（带缓存），不必为了它再扫一遍全部记录
+        first_date = self._cached_first_date() or ""
+        first_record_dt: datetime | None = None
+        if first_date:
+            try:
+                first_record_dt = datetime.strptime(first_date, "%Y-%m-%d")
+            except ValueError:
+                first_record_dt = None
+        # 只取窗口内的流水：按天索引直接切片，大流水下不再整份扫一遍
+        history_objs, history_error = await self._run_blocking(self._history_rows_since, since_date)
         for obj in history_objs:
-            ts = str(obj.get("updated_at") or "")
-            rec_dt = _parse_local_ts(ts)
-            if rec_dt is not None and (first_record_dt is None or rec_dt < first_record_dt):
-                first_record_dt = rec_dt
-            date = ts[:10]
+            date = str(obj.get("updated_at") or "")[:10]
             if len(date) != 10 or date < since_date:
                 continue
             actual = obj.get("actual") or {}
@@ -1721,6 +2768,7 @@ class ContextInspectorPlugin(Star):
                     "uncached_tokens": 0,
                     "runs": 0,
                     "cache_runs": 0,
+                    "models": {},
                 },
             )
             row["prompt_tokens"] += prompt
@@ -1730,36 +2778,60 @@ class ContextInspectorPlugin(Star):
             row["runs"] += 1
             if cached is not None or uncached is not None:
                 row["cache_runs"] += 1
+            model_key = str(obj.get("model") or "").strip() or "没记到模型名"
+            mrow = row["models"].setdefault(
+                model_key, {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "runs": 0}
+            )
+            mrow["prompt_tokens"] += prompt
+            mrow["completion_tokens"] += completion
+            mrow["cached_tokens"] += cached or 0
+            mrow["runs"] += 1
+
+        # 长期按天账本：流水过期后，更早的日子从 daily.json 补回来（永久保留）。
+        # 流水还在的日子也逐字段取 max：硬上限裁剪掉某天前几条流水时，账本才是完整值。
+        for date, drow in list(self._daily_snapshot().items()):
+            if date < since_date:
+                continue
+            safe = _sanitize_daily_row(drow)
+            cur = ledger_by_day.get(date)
+            if cur is None:
+                ledger_by_day[date] = safe
+                continue
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "uncached_tokens", "runs", "cache_runs"):
+                cur[key] = max(int(cur.get(key) or 0), int(safe.get(key) or 0))
+            for mname, mrow in (safe.get("models") or {}).items():
+                cm = cur.setdefault("models", {}).setdefault(
+                    mname,
+                    {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "runs": 0},
+                )
+                for k in ("prompt_tokens", "completion_tokens", "cached_tokens", "runs"):
+                    cm[k] = max(int(cm.get(k) or 0), int(mrow.get(k) or 0))
+        if first_record_dt is None:
+            daily_keys = list(self._daily_snapshot().keys())
+            if daily_keys:
+                try:
+                    first_record_dt = datetime.strptime(min(daily_keys), "%Y-%m-%d")
+                except ValueError:
+                    first_record_dt = None
 
         scoped_by_day: dict[str, dict] = {}
         unrecorded_tokens = 0
         unrecorded_calls = 0
-        # 与暗账页查的是同一批行：合并成一次查询 + 30 秒缓存，别让两个接口各扫一遍主库
-        db_rows, db_error = self._chat_request_rows(since_utc)
+        # 与暗账页查的是同一批数据：主库只读 SQL 聚合（文件没变就不重查），SQL 失败时退回逐行读取
+        agg_rows, db_error = await self._run_blocking(self._chat_request_agg, since_utc, first_record_dt)
         if db_error:
-            db_rows = []
+            agg_rows = []
         else:
-            for created_at, _model, umo, plugin_id, status, tin_other, tin_cached, tout in db_rows:
-                date = _utc_to_local_date(created_at)
+            for date, kind, _plugin, model, completed, unrecorded, cnt, other, cached, out, cached_present in agg_rows:
                 if not date:
                     continue
-                other = int(tin_other or 0)
-                cached = int(tin_cached or 0)
-                out = int(tout or 0)
                 tokens = other + cached + out
-                completed = str(status or "") == "completed"
-
                 # 最早一条流水之前的主库调用，记账本根本没可能记到，不算「偷偷用的」
-                row_dt = _utc_to_local_dt(created_at)
-                if first_record_dt is None or row_dt is None or row_dt < first_record_dt:
+                if unrecorded:
                     unrecorded_tokens += tokens
                     if completed:
-                        unrecorded_calls += 1
+                        unrecorded_calls += cnt
                     continue
-
-                plugin = str(plugin_id or "").strip()
-                session = str(umo or "").strip()
-                kind = "plugin" if plugin else ("nosession" if not session else "chat")
                 row = scoped_by_day.setdefault(
                     date,
                     {
@@ -1771,17 +2843,23 @@ class ContextInspectorPlugin(Star):
                         "chat_tokens": 0,
                         "plugin_tokens": 0,
                         "nosession_tokens": 0,
+                        "models": {},
                     },
                 )
                 row["other"] += other
                 row["cached"] += cached
                 row["out"] += out
                 row[f"{kind}_tokens"] += tokens
+                mname = str(model or "").strip() or "未知模型"
+                sm = row["models"].setdefault(mname, {"other": 0, "cached": 0, "out": 0, "calls": 0})
+                sm["other"] += other
+                sm["cached"] += cached
+                sm["out"] += out
                 if completed:
-                    row["calls"] += 1
-                    # 主库这一行报了缓存字段才进命中率分母（没报不能当成 0% 命中）
-                    if tin_cached is not None:
-                        row["cache_calls"] += 1
+                    row["calls"] += cnt
+                    sm["calls"] += cnt
+                    # 主库这些行报了缓存字段才进命中率分母（没报不能当成 0% 命中）
+                    row["cache_calls"] += cached_present
 
         ledger_days: list[dict] = []
         hidden_days: list[dict] = []
@@ -1793,6 +2871,9 @@ class ContextInspectorPlugin(Star):
             l_comp = int(led.get("completion_tokens") or 0)
             l_cached = int(led.get("cached_tokens") or 0)
             l_uncached = int(led.get("uncached_tokens") or 0)
+            # 没报缓存信息的运行，账本里 uncached_tokens 记的是 0，但 prompt 全都在；
+            # 不补这一刀，暗账会把整份 prompt 再算一遍（和记账本重复计）
+            l_uncached = max(l_uncached, l_prompt - l_cached)
             l_runs = int(led.get("runs") or 0)
             l_total = l_prompt + l_comp
 
@@ -1808,6 +2889,27 @@ class ContextInspectorPlugin(Star):
             h_out = max(raw_out, 0)
             h_calls = max(raw_calls, 0)
 
+            # 按模型对账：每个模型的暗账 = 主库该模型 − 记账本该模型
+            led_models = led.get("models") or {}
+            sc_models = sc.get("models") or {}
+            hidden_models: dict[str, dict] = {}
+            for mname in set(led_models.keys()) | set(sc_models.keys()):
+                lm = led_models.get(mname) or {}
+                sm = sc_models.get(mname) or {}
+                lm_prompt = int(lm.get("prompt_tokens") or 0)
+                lm_cached = int(lm.get("cached_tokens") or 0)
+                lm_uncached = max(lm_prompt - lm_cached, 0)
+                hm_cached = max(int(sm.get("cached") or 0) - lm_cached, 0)
+                hm_other = max(int(sm.get("other") or 0) - lm_uncached, 0)
+                hm_out = max(int(sm.get("out") or 0) - int(lm.get("completion_tokens") or 0), 0)
+                if hm_cached or hm_other or hm_out:
+                    hidden_models[mname] = {
+                        "prompt_tokens": hm_cached + hm_other,
+                        "completion_tokens": hm_out,
+                        "cached_tokens": hm_cached,
+                        "runs": max(int(sm.get("calls") or 0) - int(lm.get("runs") or 0), 0),
+                    }
+
             ledger_days.append(
                 {
                     "date": date,
@@ -1817,6 +2919,7 @@ class ContextInspectorPlugin(Star):
                     "uncached_tokens": l_uncached,
                     "runs": l_runs,
                     "cache_runs": int(led.get("cache_runs") or 0),
+                    "models": led_models,
                 }
             )
             hidden_days.append(
@@ -1831,6 +2934,7 @@ class ContextInspectorPlugin(Star):
                     "plugin_tokens": int(sc.get("plugin_tokens") or 0),
                     "nosession_tokens": int(sc.get("nosession_tokens") or 0),
                     "toolloop_tokens": max(int(sc.get("chat_tokens") or 0) - l_total, 0),
+                    "models": hidden_models,
                 }
             )
 
@@ -1839,25 +2943,206 @@ class ContextInspectorPlugin(Star):
         hidden_today = next((r for r in hidden_days if r["date"] == today_date), None)
 
         return {
-            "status": "ok",
-            "data": {
-                "days": days,
-                "since": since_date,
-                "available": not db_error,
-                "reason": db_error,
-                "history_error": history_error,
-                "first_record_at": first_record_dt.strftime("%Y-%m-%d %H:%M") if first_record_dt else "",
-                "ledger": ledger_days,
-                "hidden": hidden_days,
-                "today": {"date": today_date, "ledger": ledger_today, "hidden": hidden_today},
-                "notes": {
-                    "estimated_runs": estimated_runs,
-                    "clamped_days": clamped_days,
-                    "unrecorded_tokens": unrecorded_tokens,
-                    "unrecorded_calls": unrecorded_calls,
-                },
+            "days": days,
+            "since": since_date,
+            "available": not db_error,
+            "reason": db_error,
+            "history_error": history_error,
+            "first_record_at": first_record_dt.strftime("%Y-%m-%d %H:%M") if first_record_dt else "",
+            "ledger": ledger_days,
+            "hidden": hidden_days,
+            "daily_since": min(self._daily_ledger) if self._daily_ledger else "",
+            "daily_days": len(self._daily_ledger),
+            "today": {"date": today_date, "ledger": ledger_today, "hidden": hidden_today},
+            "notes": {
+                "estimated_runs": estimated_runs,
+                "clamped_days": clamped_days,
+                "unrecorded_tokens": unrecorded_tokens,
+                "unrecorded_calls": unrecorded_calls,
             },
         }
+
+    def _budget_from_days(self, data: dict, prices: dict) -> dict:
+        """用按天数据（ledger + hidden）算今天 / 本月花费，并判断是否超预算；超了每天每档只记一条日志。"""
+        daily, monthly = self._budget_cfg()
+        today_date = datetime.now().strftime("%Y-%m-%d")
+        month_start = today_date[:8] + "01"
+        today_cost = 0.0
+        month_cost = 0.0
+        if daily > 0 or monthly > 0:
+            for key in ("ledger", "hidden"):
+                for row in data.get(key) or []:
+                    if not isinstance(row, dict):
+                        continue
+                    date = str(row.get("date") or "")
+                    if date < month_start:
+                        continue
+                    c = _cost_of_row(row, prices)
+                    month_cost += c
+                    if date == today_date:
+                        today_cost += c
+        over_daily = daily > 0 and today_cost > daily
+        over_monthly = monthly > 0 and month_cost > monthly
+        if over_daily or over_monthly:
+            try:
+                for kind, flag, cost, limit in (
+                    ("daily", over_daily, today_cost, daily),
+                    ("monthly", over_monthly, month_cost, monthly),
+                ):
+                    if not flag:
+                        continue
+                    mark = f"{today_date}:{kind}"
+                    if mark in self._budget_warned:
+                        continue
+                    self._budget_warned.add(mark)
+                    label = "日预算" if kind == "daily" else "月预算"
+                    logger.warning(
+                        f"[context_inspector] 已超出{label}：当前 ¥{cost:.2f} > 预算 ¥{limit:.2f}"
+                    )
+            except Exception:
+                pass
+        return {
+            "daily": daily,
+            "monthly": monthly,
+            "today_cost": round(today_cost, 6),
+            "month_cost": round(month_cost, 6),
+            "over_daily": over_daily,
+            "over_monthly": over_monthly,
+        }
+
+    async def _budget_status(self, prices: dict) -> dict:
+        """api_usage 用：预算状态（30 秒缓存，避免 5 秒轮询反复重算 31 天走势）。"""
+        daily, monthly = self._budget_cfg()
+        if daily <= 0 and monthly <= 0:
+            return {
+                "daily": 0.0,
+                "monthly": 0.0,
+                "today_cost": 0.0,
+                "month_cost": 0.0,
+                "over_daily": False,
+                "over_monthly": False,
+            }
+        now = time.time()
+        cached = self._budget_cache
+        if cached and now - float(cached.get("at") or 0) < 30:
+            return cached["data"]
+        data = await self._trend_compute(31)
+        result = self._budget_from_days(data, prices)
+        self._budget_cache = {"at": now, "data": result}
+        return result
+
+    # ---------- 超预算主动推送 ----------
+
+    def _load_push_state(self) -> None:
+        """推送目标（上次在哪个会话发过「看汇总」）与今天已经提醒过的档位。"""
+        try:
+            if self._push_file.is_file():
+                data = json.loads(self._push_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._push_state = data
+        except Exception as e:
+            logger.warning(f"[context_inspector] 读取推送状态失败: {e}")
+        if not isinstance(self._push_state.get("notified"), dict):
+            self._push_state["notified"] = {}
+
+    def _save_push_state(self) -> None:
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            notified = self._push_state.get("notified")
+            if not isinstance(notified, dict):
+                notified = {}
+            # 只留今天的标记：跨天自动复位，文件也不会越写越长
+            self._push_state["notified"] = {
+                k: v for k, v in notified.items() if str(k).startswith(today)
+            }
+            self._push_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._push_file.with_name(self._push_file.name + ".tmp")
+            tmp.write_text(json.dumps(self._push_state, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._push_file)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 保存推送状态失败: {e}")
+
+    def _remember_push_target(self, umo: str) -> None:
+        """记下「看汇总」是在哪个会话发的，超预算时推回这里。"""
+        umo = str(umo or "").strip()
+        if not umo or umo == str(self._push_state.get("umo") or ""):
+            return
+        self._push_state["umo"] = umo
+        self._save_push_state()
+
+    def _budget_push_on(self) -> bool:
+        try:
+            return bool(self.config.get("budget_push", False))
+        except Exception:
+            return False
+
+    def _budget_push_target(self) -> str:
+        """主动推送的目标会话：配置里填的优先，其次用上次「看汇总」的会话。"""
+        target = str(self.config.get("budget_push_umo", "") or "").strip()
+        if target:
+            return target
+        return str(self._push_state.get("umo") or "").strip()
+
+    def _schedule_budget_push(self) -> None:
+        """写完一条流水顺手看一眼预算（最多 2 分钟一次），超了主动推一条到白名单会话。"""
+        if not self._budget_push_on():
+            return
+        daily, monthly = self._budget_cfg()
+        if daily <= 0 and monthly <= 0:
+            return
+        if not self._budget_push_target():
+            return
+        now = time.monotonic()
+        if now - self._budget_push_at < BUDGET_PUSH_COOLDOWN:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._budget_push_at = now
+        loop.create_task(self._push_budget_if_needed())
+
+    async def _push_budget_if_needed(self) -> None:
+        try:
+            data = await self._trend_compute(31)
+            budget = self._budget_from_days(data, self._prices)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 预算检查失败: {e}")
+            return
+        target = self._budget_push_target()
+        if not target:
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        marks = self._push_state.setdefault("notified", {})
+        pairs = (
+            ("daily", "日预算", budget.get("over_daily"), budget.get("today_cost"), budget.get("daily")),
+            ("monthly", "月预算", budget.get("over_monthly"), budget.get("month_cost"), budget.get("monthly")),
+        )
+        for kind, label, over, cost, limit in pairs:
+            if not over or float(limit or 0) <= 0:
+                continue
+            mark = f"{today}:{kind}"
+            if marks.get(mark):
+                continue
+            text = (
+                f"⚠ Token 记账本：已超出{label}\n"
+                f"当前 ¥{float(cost):.2f} > 预算 ¥{float(limit):.2f}\n"
+                f"（今天这一档只提醒一次，可在面板「全部总账」页调整预算）"
+            )
+            if await self._send_plain(target, text):
+                marks[mark] = True
+                self._save_push_state()
+
+    async def _send_plain(self, umo: str, text: str) -> bool:
+        """按会话主动发一条纯文本；失败只记日志，不影响记账本身。"""
+        if MessageChain is None:
+            return False
+        try:
+            await self.context.send_message(umo, MessageChain().message(text))
+            return True
+        except Exception as e:
+            logger.warning(f"[context_inspector] 超预算提醒发送失败({umo}): {e}")
+            return False
 
     async def api_shadow(self) -> dict:
         """暗账：主库 chat_request_stats 里、本插件没记下来的那部分模型调用。
@@ -1887,14 +3172,18 @@ class ContextInspectorPlugin(Star):
         insp_tokens = 0
         insp_runs = 0
         insp_estimated = 0
+        # 最早一条流水的日期直接从文件首行拿（带缓存），不必为了它再扫一遍全部记录
+        first_date = self._cached_first_date() or ""
         first_record_dt: datetime | None = None
-        history_objs, history_error = self._history_objs()
+        if first_date:
+            try:
+                first_record_dt = datetime.strptime(first_date, "%Y-%m-%d")
+            except ValueError:
+                first_record_dt = None
+        # 只取窗口内的流水：按天索引直接切片，大流水下不再整份扫一遍
+        history_objs, history_error = await self._run_blocking(self._history_rows_since, since_date)
         for obj in history_objs:
-            ts = str(obj.get("updated_at") or "")
-            rec_dt = _parse_local_ts(ts)
-            if rec_dt is not None and (first_record_dt is None or rec_dt < first_record_dt):
-                first_record_dt = rec_dt
-            date = ts[:10]
+            date = str(obj.get("updated_at") or "")[:10]
             if len(date) != 10 or date < since_date:
                 continue
             actual = obj.get("actual") or {}
@@ -1913,6 +3202,29 @@ class ContextInspectorPlugin(Star):
             if estimated:
                 insp_estimated += 1
 
+        # 流水过期或被裁剪的日子，从长期账本补齐（与走势页同口径：逐字段取 max）
+        for date, drow in list(self._daily_snapshot().items()):
+            if date < since_date:
+                continue
+            safe = _sanitize_daily_row(drow)
+            day_tokens = int(safe.get("prompt_tokens") or 0) + int(safe.get("completion_tokens") or 0)
+            day_runs = int(safe.get("runs") or 0)
+            cur = insp_by_day.get(date)
+            if cur is None:
+                insp_by_day[date] = {"tokens": day_tokens, "runs": day_runs}
+            else:
+                cur["tokens"] = max(int(cur.get("tokens") or 0), day_tokens)
+                cur["runs"] = max(int(cur.get("runs") or 0), day_runs)
+        if first_record_dt is None:
+            daily_keys = list(self._daily_snapshot().keys())
+            if daily_keys:
+                try:
+                    first_record_dt = datetime.strptime(min(daily_keys), "%Y-%m-%d")
+                except ValueError:
+                    first_record_dt = None
+        insp_tokens = sum(int(r.get("tokens") or 0) for r in insp_by_day.values())
+        insp_runs = sum(int(r.get("runs") or 0) for r in insp_by_day.values())
+
         inspector = {"tokens": insp_tokens, "runs": insp_runs, "estimated_runs": insp_estimated}
         base = {
             "available": False,
@@ -1926,8 +3238,8 @@ class ContextInspectorPlugin(Star):
             "inspector": inspector,
         }
 
-        # 与走势页共用同一次查询（30 秒内不重复扫主库）
-        rows, db_error = self._chat_request_rows(since_utc)
+        # 与走势页共用同一次聚合（文件没变就不重查主库）
+        rows, db_error = await self._run_blocking(self._chat_request_agg, since_utc, first_record_dt)
         if db_error:
             return {"status": "ok", "data": {**base, "reason": db_error}}
         db_path = _resolve_db_path() or ""
@@ -1952,27 +3264,19 @@ class ContextInspectorPlugin(Star):
         by_day: dict[str, dict] = {}
         by_source: dict[str, dict] = {}
         by_model: dict[str, dict] = {}
+        today_date_str = datetime.now().strftime("%Y-%m-%d")
+        by_source_today: dict[str, dict] = {}
+        by_model_today: dict[str, dict] = {}
 
-        for created_at, model, umo, plugin_id, status, tin_other, tin_cached, tout in rows:
-            date = _utc_to_local_date(created_at)
+        for date, kind, plugin, model, completed, unrecorded, cnt, other, cached, out, _cached_present in rows:
             if not date:
                 continue
-            other = int(tin_other or 0)
-            cached = int(tin_cached or 0)
-            out = int(tout or 0)
             tokens = other + cached + out
-            completed = str(status or "") == "completed"
-
-            plugin = str(plugin_id or "").strip()
-            session = str(umo or "").strip()
-            if plugin:
-                kind = "plugin"
+            if kind == "plugin":
                 source = plugin
-            elif not session:
-                kind = "nosession"
+            elif kind == "nosession":
                 source = "（无会话调用）"
             else:
-                kind = "chat"
                 source = "主对话链路"
 
             day = by_day.setdefault(
@@ -1997,18 +3301,17 @@ class ContextInspectorPlugin(Star):
             totals["cached_tokens"] += cached
             totals["output_tokens"] += out
             if completed:
-                day["db_calls"] += 1
-                totals["db_calls"] += 1
+                day["db_calls"] += cnt
+                totals["db_calls"] += cnt
             else:
-                day["failed_calls"] += 1
-                totals["failed_calls"] += 1
+                day["failed_calls"] += cnt
+                totals["failed_calls"] += cnt
 
             # 最早一条流水之前的主库调用，记账本根本没可能记到，不能算「偷偷用的」
-            row_dt = _utc_to_local_dt(created_at)
-            if first_record_dt is None or row_dt is None or row_dt < first_record_dt:
+            if unrecorded:
                 totals["unrecorded_tokens"] += tokens
                 if completed:
-                    totals["unrecorded_calls"] += 1
+                    totals["unrecorded_calls"] += cnt
                 continue
 
             day["scoped_tokens"] += tokens
@@ -2016,8 +3319,8 @@ class ContextInspectorPlugin(Star):
             totals["scoped_tokens"] += tokens
             totals[f"{kind}_tokens"] += tokens
             if completed:
-                day[f"{kind}_calls"] += 1
-                totals[f"{kind}_calls"] += 1
+                day[f"{kind}_calls"] += cnt
+                totals[f"{kind}_calls"] += cnt
 
             if kind != "chat":
                 src = by_source.setdefault(
@@ -2038,9 +3341,9 @@ class ContextInspectorPlugin(Star):
                 src["cached_tokens"] += cached
                 src["output_tokens"] += out
                 if completed:
-                    src["calls"] += 1
+                    src["calls"] += cnt
                 else:
-                    src["failed_calls"] += 1
+                    src["failed_calls"] += cnt
 
                 model_key = str(model or "未知模型")
                 mrow = by_model.setdefault(
@@ -2048,9 +3351,27 @@ class ContextInspectorPlugin(Star):
                 )
                 mrow["tokens"] += tokens
                 if completed:
-                    mrow["calls"] += 1
+                    mrow["calls"] += cnt
                 else:
-                    mrow["failed_calls"] += 1
+                    mrow["failed_calls"] += cnt
+
+                if date == today_date_str:
+                    srow = by_source_today.setdefault(
+                        source, {"source": source, "kind": kind, "tokens": 0, "calls": 0, "failed_calls": 0}
+                    )
+                    srow["tokens"] += tokens
+                    if completed:
+                        srow["calls"] += cnt
+                    else:
+                        srow["failed_calls"] += cnt
+                    mrow_today = by_model_today.setdefault(
+                        model_key, {"model": model_key, "tokens": 0, "calls": 0, "failed_calls": 0}
+                    )
+                    mrow_today["tokens"] += tokens
+                    if completed:
+                        mrow_today["calls"] += cnt
+                    else:
+                        mrow_today["failed_calls"] += cnt
 
         totals["inspector_tokens"] = insp_tokens
         totals["inspector_runs"] = insp_runs
@@ -2083,40 +3404,6 @@ class ContextInspectorPlugin(Star):
                     "hidden_tokens": max(scoped_day_tokens - insp_day_tokens, 0),
                 }
             )
-
-        today_date_str = datetime.now().strftime("%Y-%m-%d")
-        by_source_today: dict[str, dict] = {}
-        by_model_today: dict[str, dict] = {}
-        for created_at, model, umo, plugin_id, status, tin_other, tin_cached, tout in rows:
-            if _utc_to_local_date(created_at) != today_date_str:
-                continue
-            row_dt = _utc_to_local_dt(created_at)
-            if first_record_dt is None or row_dt is None or row_dt < first_record_dt:
-                continue
-            plugin = str(plugin_id or "").strip()
-            session = str(umo or "").strip()
-            if not plugin and session:
-                continue
-            other = int(tin_other or 0)
-            cached = int(tin_cached or 0)
-            out = int(tout or 0)
-            tokens = other + cached + out
-            completed = str(status or "") == "completed"
-            kind = "plugin" if plugin else "nosession"
-            source = plugin if plugin else "（无会话调用）"
-            srow = by_source_today.setdefault(source, {"source": source, "kind": kind, "tokens": 0, "calls": 0, "failed_calls": 0})
-            srow["tokens"] += tokens
-            if completed:
-                srow["calls"] += 1
-            else:
-                srow["failed_calls"] += 1
-            mkey = str(model or "未知模型")
-            mrow = by_model_today.setdefault(mkey, {"model": mkey, "tokens": 0, "calls": 0, "failed_calls": 0})
-            mrow["tokens"] += tokens
-            if completed:
-                mrow["calls"] += 1
-            else:
-                mrow["failed_calls"] += 1
 
         sources = sorted(by_source.values(), key=lambda r: r["tokens"], reverse=True)
         models = sorted(by_model.values(), key=lambda r: r["tokens"], reverse=True)
@@ -2191,7 +3478,7 @@ class ContextInspectorPlugin(Star):
                 break
 
         runs: list[dict] = []
-        objs, _ = self._history_objs()
+        objs, _ = await self._run_blocking(self._history_objs)
         total_runs = 0
         # 文件按时间追加写：从尾部往前扫，凑够 20 条就只计数、不再解析整条记录。
         # 以前是整文件遍历 + 每条完整 normalize + reverse，流水一长就跟着线性变慢。
@@ -2212,129 +3499,248 @@ class ContextInspectorPlugin(Star):
         }
 
     async def api_settings(self) -> dict:
-        """保存流水保留天数（界面上的输入框 + 保存按钮走这里）。"""
+        """保存设置：流水保留天数、日/月费用预算、自动备份开关与保留份数（可只传其中几项）。"""
         payload = await _read_json_body()
-        return self._apply_settings(payload)
+        # 改保留天数会补账本 + 整文件重写流水，挪到线程池，别占住事件循环
+        return await self._run_blocking(self._apply_settings, payload)
 
     def _apply_settings(self, payload: dict) -> dict:
-        try:
-            days = int(payload.get("keep_days"))
-        except (TypeError, ValueError):
-            return {"status": "error", "message": "keep_days 必须是整数"}
-        if days < 0 or days > 365:
-            return {"status": "error", "message": "keep_days 需在 0~365 之间"}
-        self.config["history_keep_days"] = days
+        if not isinstance(payload, dict):
+            return {"status": "error", "message": "请求体必须是对象"}
+        out: dict = {}
+        if "keep_days" in payload:
+            try:
+                days = int(payload.get("keep_days"))
+            except (TypeError, ValueError):
+                return {"status": "error", "message": "keep_days 必须是整数"}
+            if days < 0 or days > 365:
+                return {"status": "error", "message": "keep_days 需在 0~365 之间"}
+            out["keep_days"] = days
+        for key, label in (("budget_daily", "日预算"), ("budget_monthly", "月预算")):
+            if key not in payload:
+                continue
+            try:
+                v = float(payload.get(key))
+            except (TypeError, ValueError):
+                return {"status": "error", "message": f"{label}必须是数字"}
+            if v != v or v < 0 or v > 1e9:
+                return {"status": "error", "message": f"{label}需在 0~1000000000 之间"}
+            out[key] = v
+        if "auto_backup" in payload:
+            out["auto_backup"] = bool(payload.get("auto_backup"))
+        if "backup_keep" in payload:
+            try:
+                v = int(payload.get("backup_keep"))
+            except (TypeError, ValueError):
+                return {"status": "error", "message": "backup_keep 必须是整数"}
+            if v < 1 or v > 60:
+                return {"status": "error", "message": "备份保留份数需在 1~60 之间"}
+            out["backup_keep"] = v
+        if not out:
+            return {"status": "error", "message": "没有可保存的设置"}
+        # 全部字段校验通过后再写配置，避免一半生效一半报错
+        for k, v in out.items():
+            self.config[k] = v
         try:
             self.config.save_config()
         except Exception as e:
             logger.warning(f"[context_inspector] 保存配置失败: {e}")
-        # 立即按新天数裁剪
-        try:
-            lines = (
-                [ln for ln in self._history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                if self._history_file.is_file()
-                else []
-            )
-            self._write_history(self._trim_lines(lines, days))
-        except Exception as e:
-            logger.warning(f"[context_inspector] 裁剪流水失败: {e}")
+        if "keep_days" in out:
+            days = out["keep_days"]
+            # 立即按新天数裁剪
+            # 先拿完整流水补一遍长期账本：daily.json 缺的日子（旧版本/被删过）裁掉后就永远丢了
+            self._daily_backfill()
+            try:
+                lines = (
+                    [ln for ln in self._history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if self._history_file.is_file()
+                    else []
+                )
+                self._write_history(self._trim_lines(lines, days))
+            except Exception as e:
+                logger.warning(f"[context_inspector] 裁剪流水失败: {e}")
+        if "budget_daily" in out or "budget_monthly" in out:
+            self._budget_cache = None
         return {
             "status": "ok",
-            "data": {"keep_days": days, "history_count": self._history_count},
+            "data": {
+                **out,
+                "keep_days": self._history_keep_days(),
+                "budget_daily": self._budget_cfg()[0],
+                "budget_monthly": self._budget_cfg()[1],
+                "auto_backup": self._auto_backup(),
+                "backup_keep": self._backup_keep(),
+                "history_count": self._history_count,
+            },
         }
+
+    async def api_prices(self) -> dict:
+        """读取单价设置（默认单价 + 按模型单价）与内置预设。"""
+        data = dict(self._prices)
+        data["presets"] = _price_presets_payload()
+        return {"status": "ok", "data": data}
+
+    async def api_prices_save(self) -> dict:
+        """保存单价设置到服务端 prices.json（所有浏览器共用一份）。"""
+        payload = await _read_json_body()
+        self._prices = _sanitize_prices(payload)
+        self._save_prices()
+        self._budget_cache = None
+        data = dict(self._prices)
+        data["presets"] = _price_presets_payload()
+        return {"status": "ok", "data": data}
+
+    async def api_backup(self) -> dict:
+        """立即备份：把核心数据文件打成一个 zip 放进 backup/，同时返回 base64 供浏览器下载。"""
+        res = await self._run_blocking(lambda: self._write_backup(with_content=True))
+        if not res.get("ok"):
+            return {"status": "error", "message": res.get("error") or "备份失败"}
+        return {"status": "ok", "data": res}
 
     async def api_export(self) -> dict:
-        """把某一天的运行流水导出成表格（CSV 文本，前端自己下载）。
+        """把运行流水导出成 CSV 或 JSON 文本（前端自己下载）。
 
-        支持 date（默认最近一天）和 chat_type（all/group/private/unknown）。
+        支持 date（单日；不传日期也不传区间时导出全部）、date_from / date_to（日期区间，含两端，
+        给了任一即按区间导出）、chat_type（all/group/private/unknown）、model、
+        keyword（口径同流水页筛选）与 format（csv 默认 / json）。
         """
-        objs, history_error = self._history_objs()
+        objs, history_error = await self._run_blocking(self._history_objs)
         if history_error:
             return {"status": "error", "message": f"读不到流水：{history_error}"}
-
-        wanted = str(_query_get("date") or "")
-        dates = {
-            d
-            for d in ((str(obj.get("updated_at") or "")[:10] or "未知日期") for obj in objs)
-            if len(d) == 10 and d[4] == "-"
-        }
-        if not wanted or wanted not in dates:
-            wanted = max(dates) if dates else ""
 
         chat_type = str(_query_get("chat_type") or "all")
         if chat_type not in ("all", "group", "private", "unknown"):
             chat_type = "all"
+        model = str(_query_get("model") or "").strip()
+        keyword = str(_query_get("keyword") or "").strip()
+        fmt = str(_query_get("format") or "csv").strip().lower()
+        if fmt not in ("csv", "json"):
+            fmt = "csv"
+
+        date_from = _valid_date(_query_get("date_from"))
+        date_to = _valid_date(_query_get("date_to"))
+        if date_from and date_to and date_from > date_to:
+            date_from, date_to = date_to, date_from
+        range_mode = bool(date_from or date_to)
+
+        dates = {d for d in (_obj_date(obj) for obj in objs) if d != "未知日期"}
+        has_unknown = any(_obj_date(obj) == "未知日期" for obj in objs)
+        raw_wanted = str(_query_get("date") or "").strip()
+        wanted = "未知日期" if raw_wanted == "未知日期" else _valid_date(raw_wanted)
+        if range_mode:
+            wanted = ""
+        elif wanted == "未知日期":
+            if not has_unknown:
+                wanted = max(dates) if dates else ""
+        elif wanted and wanted not in dates:
+            wanted = max(dates) if dates else ""
 
         rows = []
         for obj in objs:
-            if wanted and (str(obj.get("updated_at") or "")[:10] or "未知日期") != wanted:
+            d = _obj_date(obj)
+            if range_mode:
+                if not _date_in_range(d, date_from, date_to):
+                    continue
+            elif wanted and d != wanted:
                 continue
-            if chat_type != "all" and _infer_chat_type(obj) != chat_type:
+            if not _history_match(obj, chat_type, model, keyword):
                 continue
             rows.append(_normalize_record(obj))
 
-        header = [
-            "时间",
-            "会话",
-            "类型",
-            "用户",
-            "模型",
-            "输入 token",
-            "输出 token",
-            "缓存命中",
-            "缓存未命中",
-            "耗时(秒)",
-            "估算合计",
-            "工具调用次数",
-            "实际调用工具",
-        ]
+        if range_mode:
+            label = f"{date_from or '最早'}_{date_to or '最新'}"
+        else:
+            label = wanted or "全部"
+        if model:
+            safe_model = re.sub(r"[^\w.-]+", "_", model).strip("_")[:24]
+            if safe_model:
+                label += f"_{safe_model}"
+        base = f"token记账本_{label}"
 
-        def cell(value: Any) -> str:
-            text = "" if value is None else str(value)
-            # 防公式注入：会话名/昵称/工具名可能以 = + - @ 开头，Excel 会当公式执行
-            if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
-                text = "'" + text
-            if any(ch in text for ch in ',"\n'):
-                return '"' + text.replace('"', '""') + '"'
-            return text
+        if fmt == "json":
+            content = json.dumps(rows, ensure_ascii=False, indent=2)
+            mime = "application/json;charset=utf-8"
+            filename = f"{base}.json"
+        else:
+            header = [
+                "时间",
+                "会话",
+                "类型",
+                "用户",
+                "模型",
+                "输入 token",
+                "输出 token",
+                "缓存命中",
+                "缓存未命中",
+                "耗时(秒)",
+                "LLM 轮次",
+                "估算合计",
+                "工具调用次数",
+                "实际调用工具",
+            ]
 
-        lines = [",".join(header)]
-        for r in rows:
-            actual = r.get("actual") or {}
-            cache = r.get("cache") or {}
-            est = r.get("estimate") or {}
-            dur = r.get("duration_ms")
-            called = r.get("called_tools") or []
-            called_str = " / ".join(str(x) for x in called) if isinstance(called, list) else ""
-            lines.append(
-                ",".join(
-                    [
-                        cell(r.get("updated_at")),
-                        cell(r.get("session_label") or r.get("display") or r.get("umo")),
-                        cell({"group": "群聊", "private": "私聊"}.get(r.get("chat_type"), "其他")),
-                        cell(r.get("sender_name") or r.get("display") or r.get("sender_id")),
-                        cell(r.get("model") or ""),
-                        cell(_pick(actual, "prompt_tokens")),
-                        cell(_pick(actual, "completion_tokens")),
-                        cell(_pick(cache, "cached_tokens")),
-                        cell(_pick(cache, "uncached_tokens")),
-                        cell(f"{(int(dur) / 1000):.1f}" if dur else ""),
-                        cell(_pick(est, "total")),
-                        cell(_pick(r, "tool_rounds") or 0),
-                        cell(called_str),
-                    ]
+            def cell(value: Any) -> str:
+                text = "" if value is None else str(value)
+                # 防公式注入：会话名/昵称/工具名可能以 = + - @ 开头，Excel 会当公式执行
+                if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                    text = "'" + text
+                if any(ch in text for ch in ',"\n\r'):
+                    return '"' + text.replace('"', '""') + '"'
+                return text
+
+            lines = [",".join(header)]
+            for r in rows:
+                actual = r.get("actual") or {}
+                cache = r.get("cache") or {}
+                est = r.get("estimate") or {}
+                dur = r.get("duration_ms")
+                called = r.get("called_tools") or []
+                called_str = (
+                    " / ".join(str(x) for x in called)
+                    if isinstance(called, list)
+                    else (str(called) if called else "")
                 )
-            )
+                lines.append(
+                    ",".join(
+                        [
+                            cell(r.get("updated_at")),
+                            cell(r.get("session_label") or r.get("display") or r.get("umo")),
+                            cell({"group": "群聊", "private": "私聊"}.get(r.get("chat_type"), "其他")),
+                            cell(r.get("sender_name") or r.get("display") or r.get("sender_id")),
+                            cell(r.get("model") or ""),
+                            cell(_pick(actual, "prompt_tokens")),
+                            cell(_pick(actual, "completion_tokens")),
+                            cell(_pick(cache, "cached_tokens")),
+                            cell(_pick(cache, "uncached_tokens")),
+                            cell(f"{(int(dur) / 1000):.1f}" if dur else ""),
+                            cell(_pick(r, "llm_rounds") or 0),
+                            cell(_pick(est, "total")),
+                            cell(_pick(r, "tool_rounds") or 0),
+                            cell(called_str),
+                        ]
+                    )
+                )
+            # 带 BOM：Excel 直接双击打开不会乱码
+            content = "\ufeff" + "\n".join(lines) + "\n"
+            mime = "text/csv;charset=utf-8"
+            filename = f"{base}.csv"
 
         return {
             "status": "ok",
             "data": {
                 "date": wanted,
+                "date_from": date_from,
+                "date_to": date_to,
                 "chat_type": chat_type,
+                "model": model,
+                "keyword": keyword,
+                "format": fmt,
                 "count": len(rows),
-                # 带 BOM：Excel 直接双击打开不会乱码
-                "csv": "\ufeff" + "\n".join(lines) + "\n",
-                "filename": f"token记账本_{wanted or '全部'}.csv",
+                "content": content,
+                "mime": mime,
+                "csv": content if fmt == "csv" else "",
+                "json": content if fmt == "json" else "",
+                "filename": filename,
             },
         }
 
@@ -2346,6 +3752,13 @@ class ContextInspectorPlugin(Star):
             self._write_history([])
         except Exception as e:
             logger.warning(f"[context_inspector] 清空流水失败: {e}")
+        # 长期账本也是统计的一部分：清空记录时一并清掉，避免「清空了总数还在」
+        # 换成新 dict 而不是原地 clear：线程池里的聚合读可能正持有旧引用遍历
+        with self._daily_lock:
+            self._daily_ledger = {}
+            self._save_daily()
+        self._budget_cache = None
+        self._budget_warned.clear()
         return {"status": "ok", "data": {}}
 
     # ---------- 数据采集 ----------
@@ -2770,3 +4183,309 @@ class ContextInspectorPlugin(Star):
             event.set_extra(BEGIN_KEY, None)
         except Exception as e:
             logger.error(f"[context_inspector] 收尾记录失败: {e}", exc_info=True)
+
+    # ---------- QQ 按需汇总（白名单 + 关键词触发） ----------
+
+    def _report_qqs(self) -> set[str]:
+        """配置里的 QQ 白名单（逗号 / 空格分隔）；空集合 = 功能关闭。"""
+        raw = str(self.config.get("report_qq", "") or "")
+        return {x for x in re.split(r"[\s,，;；]+", raw) if x}
+
+    async def _build_report_text(self) -> str:
+        """生成一份聊天里能直接读的消耗汇总（最近 31 天窗口，取今日 / 昨日 / 近 7 天 / 本月）。"""
+        data = await self._trend_compute(31)
+        prices = self._prices
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        week_start = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+        month_start = today[:8] + "01"
+
+        def empty() -> dict:
+            return {"prompt": 0, "completion": 0, "cached": 0, "runs": 0, "cost": 0.0, "models": {}}
+
+        by_day: dict[str, dict] = {}
+        for key in ("ledger", "hidden"):
+            for row in data.get(key) or []:
+                if not isinstance(row, dict):
+                    continue
+                date = str(row.get("date") or "")
+                if not date:
+                    continue
+                agg = by_day.setdefault(date, empty())
+                prompt = int(row.get("prompt_tokens") or 0)
+                completion = int(row.get("completion_tokens") or 0)
+                cached = int(row.get("cached_tokens") or 0)
+                agg["prompt"] += prompt
+                agg["completion"] += completion
+                agg["cached"] += cached
+                agg["runs"] += int(row.get("runs") or 0)
+                agg["cost"] += _cost_of_row(row, prices)
+                for mname, m in (row.get("models") or {}).items():
+                    if not isinstance(m, dict):
+                        continue
+                    mm = agg["models"].setdefault(
+                        mname, {"prompt": 0, "completion": 0, "cached": 0, "runs": 0}
+                    )
+                    mm["prompt"] += int(m.get("prompt_tokens") or 0)
+                    mm["completion"] += int(m.get("completion_tokens") or 0)
+                    mm["cached"] += int(m.get("cached_tokens") or 0)
+                    mm["runs"] += int(m.get("runs") or 0)
+
+        def span(start: str, end: str) -> dict:
+            out = empty()
+            for date, agg in by_day.items():
+                if not (start <= date <= end):
+                    continue
+                out["prompt"] += agg["prompt"]
+                out["completion"] += agg["completion"]
+                out["cached"] += agg["cached"]
+                out["runs"] += agg["runs"]
+                out["cost"] += agg["cost"]
+                for mname, mm in agg["models"].items():
+                    om = out["models"].setdefault(
+                        mname, {"prompt": 0, "completion": 0, "cached": 0, "runs": 0}
+                    )
+                    for k in ("prompt", "completion", "cached", "runs"):
+                        om[k] += mm[k]
+            return out
+
+        def hit_rate(agg: dict) -> str:
+            p = agg["prompt"]
+            return f"{agg['cached'] * 100.0 / p:.1f}%" if p > 0 else "—"
+
+        def block(label: str, agg: dict) -> list[str]:
+            return [
+                f"{label}：{agg['runs']} 次 · 费用 ¥{agg['cost']:.2f}",
+                f"输入 {_fmt_tokens(agg['prompt'])} · 输出 {_fmt_tokens(agg['completion'])} · 缓存命中 {hit_rate(agg)}",
+            ]
+
+        lines = [f"📊 Token 记账本 · {today[5:]} 消耗汇总"]
+        if not by_day:
+            lines.append("最近 31 天没有记录到模型调用。")
+            return "\n".join(lines)
+
+        today_agg = by_day.get(today) or empty()
+        yday_agg = by_day.get(yesterday) or empty()
+        week_agg = span(week_start, today)
+        month_agg = span(month_start, today)
+
+        lines.append("")
+        lines.extend(block(f"今日（{today[5:]}）", today_agg))
+        lines.append("")
+        lines.extend(block(f"昨日（{yesterday[5:]}）", yday_agg))
+        lines.append("")
+        lines.append(f"近 7 天：{week_agg['runs']} 次 · 费用 ¥{week_agg['cost']:.2f}")
+        lines.append(f"本月至今：{month_agg['runs']} 次 · 费用 ¥{month_agg['cost']:.2f}")
+
+        daily_budget, monthly_budget = self._budget_cfg()
+        if daily_budget > 0 or monthly_budget > 0:
+            lines.append("")
+            if daily_budget > 0:
+                over = "（已超）" if today_agg["cost"] > daily_budget else ""
+                lines.append(f"日预算 ¥{daily_budget:.2f} · 今日已用 ¥{today_agg['cost']:.2f}{over}")
+            if monthly_budget > 0:
+                over = "（已超）" if month_agg["cost"] > monthly_budget else ""
+                lines.append(f"月预算 ¥{monthly_budget:.2f} · 本月已用 ¥{month_agg['cost']:.2f}{over}")
+
+        top = sorted(
+            week_agg["models"].items(),
+            key=lambda kv: kv[1]["prompt"] + kv[1]["completion"],
+            reverse=True,
+        )[:3]
+        if top:
+            lines.append("")
+            lines.append("近 7 天模型用量 Top 3")
+            for i, (mname, mm) in enumerate(top, 1):
+                cost = _cost_of_row(
+                    {
+                        "models": {
+                            mname: {
+                                "prompt_tokens": mm["prompt"],
+                                "completion_tokens": mm["completion"],
+                                "cached_tokens": mm["cached"],
+                            }
+                        }
+                    },
+                    prices,
+                )
+                lines.append(f"{i}. {mname} · {_fmt_tokens(mm['prompt'] + mm['completion'])} · ¥{cost:.2f}")
+
+        notes = data.get("notes") or {}
+        extra = []
+        if int(notes.get("estimated_runs") or 0) > 0:
+            extra.append(f"{notes['estimated_runs']} 条为估算用量")
+        if int(notes.get("unrecorded_tokens") or 0) > 0:
+            extra.append(f"另有 {_fmt_tokens(notes['unrecorded_tokens'])} token 是插件启用前的旧调用，未计入")
+        if extra:
+            lines.append("")
+            lines.append("注：" + "；".join(extra))
+        return "\n".join(lines)
+
+    @filter.command(
+        "看汇总",
+        alias={"账单汇总", "消耗汇总", "看账单", "token汇总", "费用汇总", "看消耗", "看花费", "看费用", "消耗情况"},
+    )
+    async def cmd_report(self, event: AstrMessageEvent):
+        """聊天里按需查看最近消耗汇总：仅在插件配置填了 QQ 白名单、且发送者在名单内时回复。"""
+        qqs = self._report_qqs()
+        if not qqs:
+            return
+        try:
+            sender = str(event.get_sender_id() or "").strip()
+        except Exception:
+            sender = ""
+        if sender not in qqs:
+            return
+        try:
+            text = await self._build_report_text()
+        except Exception as e:
+            logger.warning(f"[context_inspector] 生成汇总失败: {e}")
+            text = "汇总生成失败，请查看 AstrBot 日志。"
+        try:  # 顺手把这个会话记成超预算提醒的默认目标
+            self._remember_push_target(event.unified_msg_origin)
+        except Exception:
+            pass
+        yield event.plain_result(text)
+
+    # ---------- 会话用量 / 本轮上下文明细（聊天命令） ----------
+
+    def _session_usage_rows(self, umo: str, hours: int = 24) -> tuple[list[dict], str]:
+        """某个会话最近 N 小时内的流水（按时间倒序），返回（记录列表, 错误信息）。"""
+        cutoff = datetime.now() - timedelta(hours=max(1, int(hours or 24)))
+        # 只取覆盖这个时间窗的那几天（按天索引），不用把整份流水都过一遍
+        objs, err = self._history_rows_since(cutoff.strftime("%Y-%m-%d"))
+        rows: list[tuple[datetime, dict]] = []
+        for obj in objs:
+            if not isinstance(obj, dict) or str(obj.get("umo") or "") != umo:
+                continue
+            ts = str(obj.get("updated_at") or "")
+            try:
+                dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                continue
+            if dt >= cutoff:
+                rows.append((dt, obj))
+        rows.sort(key=lambda x: x[0], reverse=True)
+        return [r for _, r in rows], err
+
+    def _session_usage_text(self, umo: str) -> str:
+        """本会话近 24 小时用量（聊天里直接读）：次数、输入（命中/未命中）、输出、命中率、估算花费。"""
+        rows, err = self._session_usage_rows(umo, 24)
+        if not rows:
+            live = self._records.get(umo)
+            if isinstance(live, dict):
+                # 记录缓存里的最近一轮也必须是 24 小时内的，否则不能当成「近 24 小时」展示
+                try:
+                    ts = str(live.get("updated_at") or "")[:19]
+                    if datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") >= datetime.now() - timedelta(hours=24):
+                        rows = [live]
+                except ValueError:
+                    pass
+        lines = ["本会话·近 24 小时"]
+        if not rows:
+            if err:
+                lines.append("读取流水失败：" + str(err))
+            else:
+                lines.append("没有记录到模型调用。")
+            return "\n".join(lines)
+        prices = self._prices
+        runs = 0
+        prompt = completion = cached = uncached = 0
+        cache_runs = 0
+        cost = 0.0
+        for obj in rows:
+            runs += 1
+            actual = obj.get("actual") or {}
+            p = _pick(actual, "prompt_tokens")
+            if p is None:
+                est = obj.get("estimate") or {}
+                p = _pick(est, "total") or 0
+            c = _pick(actual, "completion_tokens") or 0
+            cache = obj.get("cache") or {}
+            cached_v = _pick(cache, "cached_tokens")
+            uncached_v = _pick(cache, "uncached_tokens")
+            prompt += max(0, int(p or 0))
+            completion += max(0, int(c or 0))
+            if cached_v is not None or uncached_v is not None:
+                cache_runs += 1
+                cached += max(0, int(cached_v or 0))
+                uncached += max(0, int(uncached_v or 0))
+            cost += _row_cost(
+                int(p or 0), int(cached_v or 0), int(c or 0), _price_for(prices, obj.get("model"))
+            )
+        lines.append(f"调用 {runs} 次")
+        if cache_runs > 0:
+            lines.append(
+                f"输入 {_fmt_tokens(prompt)}（命中 {_fmt_tokens(cached)} / 未命中 {_fmt_tokens(uncached)}）"
+            )
+        else:
+            lines.append(f"输入 {_fmt_tokens(prompt)}")
+        lines.append(f"输出 {_fmt_tokens(completion)}")
+        if cache_runs > 0 and (cached + uncached) > 0:
+            lines.append(f"缓存命中率 {cached * 100.0 / (cached + uncached):.2f}%")
+        else:
+            lines.append("缓存命中率 —")
+        lines.append("")
+        lines.append(f"估算花费 约 ¥{cost:.3f}")
+        lines.append("（只是估算，正式账单看供应商后台）")
+        return "\n".join(lines)
+
+    def _context_detail_text(self, umo: str) -> str:
+        """最近一轮 LLM 请求的上下文构成（历史消息 / 工具定义 / 系统提示 / 当前消息 / 图片）。"""
+        record = self._records.get(umo)
+        est: Any = None
+        if isinstance(record, dict):
+            est = record.get("estimate_last_round")
+            if not isinstance(est, dict) or not est:
+                est = record.get("estimate")
+        if not isinstance(est, dict) or not est:
+            # 记录缓存里没有估算（旧记录 / 已被上限淘汰），从最近 30 天的流水里找最近一条带估算的
+            rows, _ = self._session_usage_rows(umo, 24 * 30)
+            for row in rows:
+                cand = row.get("estimate_last_round")
+                if not isinstance(cand, dict) or not cand:
+                    cand = row.get("estimate")
+                if isinstance(cand, dict) and cand:
+                    est = cand
+                    break
+        if not isinstance(est, dict) or not est:
+            return "本会话还没有上下文记录，先让机器人回复一条消息。"
+        items = [
+            ("历史消息", int(est.get("history") or 0)),
+            ("工具定义（tools schema）", int(est.get("tools") or 0)),
+            ("系统提示（persona/指令）", int(est.get("system") or 0)),
+            ("当前消息", int(est.get("prompt") or 0)),
+            ("图片/语音", int(est.get("media") or 0)),
+        ]
+        extra = int(est.get("extra") or 0)
+        if extra > 0:
+            items.append(("临时注入", extra))
+        total = sum(v for _, v in items) or int(est.get("total") or 0)
+        items.sort(key=lambda kv: kv[1], reverse=True)
+        lines = [f"本轮上下文明细：{_fmt_tokens(total, 2)} token"]
+        for label, value in items:
+            share = (value * 100.0 / total) if total > 0 else 0.0
+            filled = int(round(share / 100.0 * 20))
+            filled = max(0, min(20, filled))
+            lines.append("█" * filled + "·" * (20 - filled))
+            lines.append(f"{label}：{_fmt_tokens(value, 2)}（{share:.1f}%）")
+        lines.append("口径：heuristic，工具定义为空时说明本轮没挂工具")
+        return "\n".join(lines)
+
+    @filter.command("会话用量", alias={"本会话用量", "会话消耗", "会话费用", "会话统计"})
+    async def cmd_session_usage(self, event: AstrMessageEvent, mode: str = ""):
+        """聊天里查看本会话近 24 小时用量；加「明细」看最近一轮的上下文构成。"""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if not umo:
+                return
+            arg = str(mode or "").strip().lower()
+            if arg in ("明细", "详情", "上下文", "detail", "ctx"):
+                text = self._context_detail_text(umo)
+            else:
+                text = self._session_usage_text(umo)
+        except Exception as e:
+            logger.warning(f"[context_inspector] 会话用量生成失败: {e}")
+            text = "会话用量生成失败，请查看 AstrBot 日志。"
+        yield event.plain_result(text)
